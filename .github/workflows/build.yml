@@ -1,0 +1,41 @@
+name: Build HOOTY Pocket
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core + M5Unified
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.2.0
+          arduino-cli lib install M5Unified
+
+      - name: Prepare sketch folder
+        run: |
+          mkdir -p build_src/HOOTY_Pocket
+          cp HOOTY_Pocket.ino build_src/HOOTY_Pocket/
+
+      - name: Compile
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:FlashSize=8M,PartitionScheme=huge_app \
+            --output-dir out \
+            build_src/HOOTY_Pocket
+          ls -la out
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: HOOTY_Pocket_firmware
+          path: out/*.merged.bin
