@@ -1,4 +1,4 @@
-// HOOTY AI v2.5 - M5StickS3 (brain and voice of both robots)
+// HOOTY AI v2.6 - M5StickS3 (brain and voice of both robots)
 // A hold = talk | A tap = duo on/off | A while running = stop
 // B click = volume | B hold 2s = setup
 #include <M5Unified.h>
@@ -27,6 +27,8 @@ const int      DUO_REPLIES = 6;              // replies in one duo talk
 
 const char* NAMES[2]  = {"هوتي", "رعد"};
 const char* VOICES[2] = {"Leda", "Algenib"};
+const char* AZ_VOICES[2] = {"ar-IQ-RanaNeural", "ar-IQ-BasselNeural"};   // Iraqi voices
+const char* AZ_PITCH[2]  = {"+15%", "-8%"};
 const char* STYLES[2] = {"cute cheerful little robot, Iraqi Arabic accent",
                          "grumpy sarcastic old robot, Iraqi Arabic accent"};
 const char* PERSONAS[2] = {
@@ -40,7 +42,7 @@ const char* RULES =
 M5Canvas canvas(&M5.Display);
 Preferences prefs;
 WebServer server(80);
-String ssid, pass, apiKey, chatModel, ttsModel;
+String ssid, pass, apiKey, chatModel, ttsModel, azKey, azRegion;
 String apPass;
 bool setupMode = false;
 
@@ -359,7 +361,49 @@ bool beepVoice(const String& text) {
   return true;
 }
 
+// Azure Speech (free F0): Iraqi voice, the reply is a ready WAV
+bool azureVoice(const String& text) {
+  String t = text;
+  t.replace("&", "&amp;"); t.replace("<", "&lt;"); t.replace(">", "&gt;");
+  String ssml = String("<speak version='1.0' xml:lang='ar-IQ'><voice name='") + AZ_VOICES[jobWho] +
+                "'><prosody pitch='" + AZ_PITCH[jobWho] + "'>" + t + "</prosody></voice></speak>";
+  String url = "https://" + azRegion + ".tts.speech.microsoft.com/cognitiveservices/v1";
+  esp_http_client_config_t cfg = {};
+  cfg.url = url.c_str();
+  cfg.method = HTTP_METHOD_POST;
+  cfg.timeout_ms = 20000;
+  cfg.buffer_size = 4096;
+  cfg.buffer_size_tx = 2048;
+  cfg.crt_bundle_attach = esp_crt_bundle_attach;
+  esp_http_client_handle_t c = esp_http_client_init(&cfg);
+  if (!c) { jobErr = "Azure init failed"; return false; }
+  esp_http_client_set_header(c, "Ocp-Apim-Subscription-Key", azKey.c_str());
+  esp_http_client_set_header(c, "Content-Type", "application/ssml+xml");
+  esp_http_client_set_header(c, "X-Microsoft-OutputFormat", "riff-24khz-16bit-mono-pcm");
+  esp_http_client_set_header(c, "User-Agent", "HOOTY");
+  bool ok = esp_http_client_open(c, ssml.length()) == ESP_OK;
+  if (ok) ok = sendAll(c, ssml.c_str(), ssml.length());
+  if (ok) ok = esp_http_client_fetch_headers(c) >= 0;
+  if (!ok) { jobErr = "No connection to Azure"; esp_http_client_cleanup(c); return false; }
+  size_t n = 0; int r = 0;
+  while (n < RESP_CAP - 1) {
+    size_t want = RESP_CAP - 1 - n; if (want > 4096) want = 4096;
+    r = esp_http_client_read(c, resp + n, want);
+    if (r <= 0) break;
+    n += r;
+  }
+  int code = esp_http_client_get_status_code(c);
+  esp_http_client_cleanup(c);
+  if (code != 200) { jobErr = "Azure HTTP " + String(code); return false; }
+  if (r < 0 || n < 100 || memcmp(resp, "RIFF", 4) != 0) { jobErr = "Azure voice cut off"; return false; }
+  wavLen = n;
+  louder((uint8_t*)resp, wavLen);
+  return true;
+}
+
+// Voice order: Azure Iraqi -> Gemini -> robot beeps
 bool makeVoice(const String& text) {
+  if (azKey.length() && azRegion.length() && azureVoice(text)) return true;
   if (millis() < beepUntil) return beepVoice(text);
   JsonDocument d;
   d["contents"][0]["role"] = "user";
@@ -508,6 +552,8 @@ button{background:#22d3ee;font-weight:bold}</style><h2>إعداد هوتي</h2>
 مفتاح Gemini API<input name="k" type="password" autocomplete="off">
 نموذج المحادثة (اختياري)<input name="c" dir="ltr" placeholder="gemini-3.8-flash">
 نموذج الصوت (اختياري)<input name="v" dir="ltr" placeholder="gemini-3.8-flash-lite-tts">
+مفتاح Azure Speech (للصوت العراقي)<input name="ak" type="password" autocomplete="off">
+منطقة Azure (Region)<input name="ar" dir="ltr" placeholder="westeurope">
 <button>حفظ وتشغيل</button></form></html>)HTML";
 
 void saveArg(const char* arg, const char* key) {
@@ -525,6 +571,7 @@ void startSetup() {
   server.on("/save", HTTP_POST, []() {
     saveArg("s", "ssid"); saveArg("p", "pass"); saveArg("k", "key");
     saveArg("c", "chat"); saveArg("v", "tts");
+    saveArg("ak", "azkey"); saveArg("ar", "azreg");
     server.send(200, "text/html; charset=utf-8", "<meta charset=utf-8><h2 dir=rtl>تم الحفظ، هوتي يشتغل هسه</h2>");
     delay(800);
     ESP.restart();
@@ -665,6 +712,9 @@ void setup() {
   apiKey = prefs.getString("key", "");
   chatModel = prefs.getString("chat", DEF_CHAT);
   ttsModel = prefs.getString("tts", DEF_TTS);
+  azKey = prefs.getString("azkey", "");
+  azRegion = prefs.getString("azreg", "");
+  azRegion.toLowerCase(); azRegion.replace(" ", "");
   volume = prefs.getUChar("vol", 255);
   M5.Speaker.setVolume(volume);
   if (!ssid.length() || !apiKey.length()) { startSetup(); return; }
