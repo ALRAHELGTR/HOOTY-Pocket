@@ -1,4 +1,4 @@
-// HOOTY AI v2.1 - M5StickS3 (brain and voice of both robots)
+// HOOTY AI v2.2 - M5StickS3 (brain and voice of both robots)
 // A hold = talk | A tap = duo on/off | A while running = stop
 // B click = volume | B hold 2s = setup
 #include <M5Unified.h>
@@ -126,8 +126,10 @@ bool sendAll(esp_http_client_handle_t c, const char* d, size_t n) {
   return true;
 }
 
+int lastCode = 0;
+
 // Sends head + base64(audio) + tail; the reply goes into resp
-bool post(const String& model, const String& head, const uint8_t* audio, size_t audioN, const String& tail) {
+bool postOnce(const String& model, const String& head, const uint8_t* audio, size_t audioN, const String& tail) {
   String url = String(API) + model + ":generateContent";
   esp_http_client_config_t cfg = {};
   cfg.url = url.c_str();
@@ -136,6 +138,7 @@ bool post(const String& model, const String& head, const uint8_t* audio, size_t 
   cfg.buffer_size = 4096;
   cfg.buffer_size_tx = 2048;
   cfg.crt_bundle_attach = esp_crt_bundle_attach;   // verifies Google's certificate
+  lastCode = -1;
   esp_http_client_handle_t c = esp_http_client_init(&cfg);
   if (!c) { jobErr = "HTTP init failed"; return false; }
   esp_http_client_set_header(c, "Content-Type", "application/json");
@@ -166,6 +169,7 @@ bool post(const String& model, const String& head, const uint8_t* audio, size_t 
   }
   resp[n] = 0;
   int code = esp_http_client_get_status_code(c);
+  lastCode = code;
   bool full = esp_http_client_is_complete_data_received(c);
   esp_http_client_cleanup(c);
 
@@ -176,8 +180,19 @@ bool post(const String& model, const String& head, const uint8_t* audio, size_t 
     jobErr = "HTTP " + String(code) + ": " + m.substring(0, 110);
     return false;
   }
-  if (r < 0 || !full) { jobErr = "Reply was cut off"; return false; }
+  if (r < 0 || !full) { jobErr = "Reply was cut off"; lastCode = -1; return false; }
   return true;
+}
+
+// Google busy (503) or a dropped connection: wait and try again, up to 4 times
+bool post(const String& model, const String& head, const uint8_t* audio, size_t audioN, const String& tail) {
+  for (int a = 0; a < 4; a++) {
+    if (postOnce(model, head, audio, audioN, tail)) return true;
+    bool retry = lastCode < 0 || lastCode == 500 || lastCode == 502 || lastCode == 503 || lastCode == 504;
+    if (!retry || a == 3) break;
+    vTaskDelay((1500 + a * 2500) / portTICK_PERIOD_MS);
+  }
+  return false;
 }
 
 // ---------- AI ----------
@@ -235,8 +250,8 @@ bool askGemini(String& reply) {
     int p = body.indexOf("@@AUDIO@@");
     uint8_t* wav = (uint8_t*)rec;
     wavHeader(wav, recN * 2);
-    if (!post(chatModel, body.substring(0, p), wav, 44 + recN * 2, body.substring(p + 9))) return false;
-  } else if (!post(chatModel, body, nullptr, 0, "")) return false;
+    if (!post(chatModel, body.substring(0, p), wav, 44 + recN * 2, body.substring(p + 9))) { jobErr = "Chat " + jobErr; return false; }
+  } else if (!post(chatModel, body, nullptr, 0, "")) { jobErr = "Chat " + jobErr; return false; }
 
   JsonDocument r;
   if (deserializeJson(r, (const char*)resp)) { jobErr = "Bad reply"; return false; }
@@ -267,7 +282,7 @@ bool makeVoice(const String& text) {
   d["generationConfig"]["responseModalities"][0] = "AUDIO";
   d["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] = VOICES[jobWho];
   String body; serializeJson(d, body);
-  if (!post(ttsModel, body, nullptr, 0, "")) return false;
+  if (!post(ttsModel, body, nullptr, 0, "")) { jobErr = "Voice " + jobErr; return false; }
   char* q = strstr(resp, "\"data\"");
   if (q) q = strchr(q + 6, '"');
   if (!q) { jobErr = "No voice in reply"; return false; }
