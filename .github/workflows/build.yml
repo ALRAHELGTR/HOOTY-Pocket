@@ -30,7 +30,7 @@ jobs:
         run: |
           set +e
           arduino-cli compile \
-            --fqbn esp32:esp32:esp32s3:FlashSize=8M,PartitionScheme=huge_app \
+            --fqbn esp32:esp32:esp32s3:FlashSize=8M,PartitionScheme=huge_app,PSRAM=opi \
             --output-dir out \
             build_src/HOOTY_Pocket > build_log.txt 2>&1
           CODE=$?

@@ -1,7 +1,8 @@
 // =====================================================
-//  HOOTY Pocket v2.0  -  M5StickS3
+//  HOOTY Pocket v3.0  -  M5StickS3
 //  روبوت جيب حي: عيون + فم + تقليد الصوت + رقص + حيوان أليف (أكل/طاقة/سعادة)
-//  + حساس حركة/اتزان + نرد + واي فاي + بلوتوث
+//  + حساس حركة/اتزان + نرد + فعاليات وألعاب (عركة/سرعة) + ساعة وطقس + ذكاء اصطناعي Gemini
+//  + واي فاي + بلوتوث
 //  المكتبة: M5Unified فقط   |   Partition Scheme = Huge APP
 // =====================================================
 
@@ -9,6 +10,9 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <time.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -18,9 +22,10 @@
 struct Note { uint16_t f; uint16_t ms; };
 enum Mood {
   M_NORMAL, M_HAPPY, M_SAD, M_ANGRY, M_SLEEPY, M_SLEEP, M_SURPRISED, M_DIZZY, M_LOVE,
-  M_WINK, M_LAUGH, M_CRY, M_CURIOUS, M_SCARED, M_YAWN, M_EAT, M_TALK, M_LISTEN, M_BORED, M_DANCE
+  M_WINK, M_LAUGH, M_CRY, M_CURIOUS, M_SCARED, M_YAWN, M_EAT, M_TALK, M_LISTEN, M_BORED, M_DANCE, M_SULK
 };
-enum Screen { SC_EYES, SC_STATS, SC_DICE, SC_INFO };
+enum Screen { SC_EYES, SC_STATS, SC_DICE, SC_CLOCK, SC_INFO, SC_WEATHER, SC_FIGHT, SC_REACT };
+enum Invite { INV_NONE, INV_FIGHT, INV_REACT, INV_DICE };
 enum VoiceMode { V_CHIP, V_NORMAL, V_DEEP, V_ROBOT, V_REVERSE };
 enum RecState { R_IDLE, R_REC, R_FINISH, R_PLAY };
 
@@ -61,12 +66,12 @@ Screen screen = SC_EYES;
 BLEServer* bleServer = nullptr;
 BLECharacteristic* txChar = nullptr;
 volatile bool bleConnected = false, bleRestartAdv = false, blePending = false;
-char bleCmd[32];
+char bleCmd[128];
 unsigned long lastNotify = 0;
 
 // المزاج
 const char* moodName[] = {"normal","happy","sad","angry","sleepy","sleep","surprised","dizzy","love",
-  "wink","laugh","cry","curious","scared","yawn","eat","talk","listen","bored","dance"};
+  "wink","laugh","cry","curious","scared","yawn","eat","talk","listen","bored","dance","sulk"};
 Mood mood = M_NORMAL, baseMood = M_NORMAL;
 unsigned long moodUntil = 0, moodStart = 0, moodDur = 1;
 Mood qMood = M_NORMAL; unsigned long qDur = 0; bool qHas = false;
@@ -103,6 +108,36 @@ const float VPITCH[] = {1.55f, 1.0f, 0.75f, 1.1f, 1.35f};
 const char* voiceName[] = {"chipmunk", "normal", "deep", "robot", "reverse"};
 unsigned long recLastLoud = 0, recStart = 0, playStart = 0, playEnd = 0, mimicCooldown = 0;
 int talkAmp = 0;
+bool eventsOn = true;
+
+// ---------------- النت والذكاء الاصطناعي ----------------
+String wifiSsid = "", wifiPass = "", geminiKey = "", geminiModel = "gemini-2.5-flash";
+float wxLat = 33.31f, wxLon = 44.36f;
+bool wifiOK = false, timeOK = false, wxOK = false;
+unsigned long wifiTryAt = 0, lastWeather = 0;
+float wxTemp = 0; int wxCode = 0;
+volatile int netJob = 0;               // 0 لا شي، 1 طقس، 2 ذكاء
+volatile bool aiBusy = false, aiDone = false;
+int aiKind = 0;                        // 0 سوالف، 1 فكرة، 2 مشاغبة
+String aiPrompt = "", aiOut = "", lastReply = "", chatHist = "";
+
+// ---------------- الفقاعة (كلام على الشاشة) ----------------
+String bubbleText = ""; unsigned long bubbleUntil = 0, bubbleStart = 0;
+
+// ---------------- الفعاليات ----------------
+Invite invite = INV_NONE; unsigned long inviteUntil = 0;
+unsigned long nextEvent = 90000, eventScreenUntil = 0;
+int sulkPets = 0; int lastChimeHour = -1; bool greetedToday = false; int lastGreetDay = -1;
+
+// ---------------- لعبة العركة ----------------
+int hpMe = 100, hpBot = 100, fightResult = 0;
+bool atkPending = false, superUsed = false;
+unsigned long fightNextAtk = 0, atkWarnUntil = 0, blockUntil = 0, blockCool = 0,
+              botBlockUntil = 0, hitFlashUntil = 0, meFlashUntil = 0, fightEndAt = 0;
+char fightMsg[16] = "";  unsigned long fightMsgUntil = 0;
+
+// ---------------- لعبة السرعة ----------------
+int reactState = 0; unsigned long reactGoAt = 0, reactEndAt = 0; int reactMs = 0, reactBest = 9999;
 
 // ---------------- الأصوات ----------------
 const Note SND_HELLO[]  = {{880,80},{1175,80},{1568,140},{0,0}};
@@ -127,6 +162,16 @@ const Note SND_DICE[]   = {{3000,15},{0,40},{3000,15},{0,60},{3000,15},{0,80},{3
 const Note SND_CLICK[]  = {{2500,20},{0,0}};
 const Note SND_WINK[]   = {{1600,40},{2400,60},{0,0}};
 const Note SND_HMM[]    = {{600,120},{750,200},{0,0}};
+const Note SND_WARN[]   = {{2200,60},{0,40},{2200,60},{0,0}};
+const Note SND_PUNCH[]  = {{300,40},{180,60},{0,0}};
+const Note SND_BLOCK[]  = {{3000,25},{2600,40},{0,0}};
+const Note SND_WIN[]    = {{1047,100},{1319,100},{1568,100},{2093,300},{0,0}};
+const Note SND_LOSE[]   = {{600,150},{500,150},{400,150},{300,400},{0,0}};
+const Note SND_CHIME[]  = {{1568,200},{1319,200},{1047,200},{784,400},{0,0}};
+const Note SND_GO[]     = {{2800,120},{0,0}};
+const Note SND_HMPH[]   = {{400,80},{300,160},{0,0}};
+const Note SND_THINK[]  = {{900,60},{0,60},{1100,60},{0,60},{1300,60},{0,0}};
+const Note SND_FIGHT[]  = {{500,80},{700,80},{500,80},{900,200},{0,0}};
 
 const Note* sndPtr = nullptr;
 int sndIdx = 0;
@@ -239,7 +284,7 @@ void allocRec() {
   want = REC_RATE * 3;
   while (want >= REC_RATE / 2) {
     size_t blk = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-    if (blk > want * 2 + 40000) {
+    if (blk > want * 2 + 100000) {
       recBuf = (int16_t*)heap_caps_malloc(want * 2, MALLOC_CAP_8BIT);
       if (recBuf) { recMax = want; return; }
     }
@@ -402,6 +447,8 @@ int shakeHits = 0;
 unsigned long shakeWin = 0, ffStart = 0, ffCool = 0, tapBlock = 0;
 
 void rollDice();
+void fightPunch(int dmg);
+void sayBubble(String t, unsigned long ms);
 
 void onTap() {
   lastInteract = millis();
@@ -439,6 +486,7 @@ void imuTick() {
       shakeHits = 0; shakeWin = 0; tapBlock = now + 1500;
       lastInteract = now;
       if (screen == SC_DICE) rollDice();
+      else if (screen == SC_FIGHT) { if (!superUsed) { superUsed = true; fightPunch(20); } }
       else {
         if (isSleeping()) { baseMood = M_NORMAL; M5.Display.setBrightness(brightness); }
         setMood(M_DIZZY, 3000); playSnd(SND_DIZZY);
@@ -541,12 +589,13 @@ void drawEyes() {
   unsigned long now = millis();
   canvas.fillScreen(C_BG);
 
-  bool hasMouth = (mood == M_TALK || mood == M_EAT || mood == M_YAWN || mood == M_LAUGH);
+  bool bub = bubbleOn();
+  bool hasMouth = !bub && (mood == M_TALK || mood == M_EAT || mood == M_YAWN || mood == M_LAUGH);
   float prog = (float)(now - moodStart) / (float)moodDur;
   if (prog > 1) prog = 1;
 
   int w = 52, h = 60;
-  int cy = H / 2 + (int)lookY - (int)bounce - (hasMouth ? 14 : 0);
+  int cy = H / 2 + (int)lookY - (int)bounce - ((hasMouth || bub) ? 16 : 0);
   int eh = max(4, (int)(h * openness));
 
   for (int i = 0; i < 2; i++) {
@@ -590,16 +639,21 @@ void drawEyes() {
         eyeBox(bx, by, w, eh, C_EYE);
         canvas.fillRect(bx - w / 2 - 2, by - eh / 2 - 2, w + 4, eh / 2 + 2, C_BG);
       } break;
+      case M_SULK: {
+        int bx = cx - 18, sh = max(4, (int)(eh * 0.7f));
+        eyeBox(bx, cy + 4, w, sh, C_EYE);
+        if (sh > 16) lidAngry(bx, cy + 4, w, sh, i);
+      } break;
       case M_LISTEN: eyeBox(cx, cy, w + 4, max(4, (int)(64 * openness)), C_EYE); break;
       default: eyeBox(cx, cy, w, eh, C_EYE); break;   // NORMAL / TALK
     }
   }
 
   // الفم
-  if (mood == M_TALK)  drawMouth(constrain(talkAmp / 120, 0, 26));
-  if (mood == M_EAT)   drawMouth(((now / 120) % 2) ? 20 : 3);
-  if (mood == M_YAWN)  drawMouth((int)(26 * sinf(PI * prog)));
-  if (mood == M_LAUGH) drawMouth(14 + (int)(6 * sinf(now / 70.0f)));
+  if (hasMouth && mood == M_TALK)  drawMouth(constrain(talkAmp / 120, 0, 26));
+  if (hasMouth && mood == M_EAT)   drawMouth(((now / 120) % 2) ? 20 : 3);
+  if (hasMouth && mood == M_YAWN)  drawMouth((int)(26 * sinf(PI * prog)));
+  if (hasMouth && mood == M_LAUGH) drawMouth(14 + (int)(6 * sinf(now / 70.0f)));
 
   // إضافات
   if (mood == M_SLEEP) {
@@ -614,6 +668,7 @@ void drawEyes() {
     int bars = constrain(talkAmp / 150, 0, 8);
     for (int b = 0; b < bars; b++) canvas.fillRect(W - 12, H - 10 - b * 12, 8, 9, C_EYE);
   }
+  drawBubble();
   drawBattery();
   drawToast();
   canvas.pushSprite(0, 0);
@@ -681,7 +736,7 @@ void drawInfoScreen() {
   canvas.fillScreen(C_BG);
   canvas.setTextColor(C_EYE);
   canvas.setTextSize(2);
-  canvas.drawString("HOOTY Pocket 2", 6, 4);
+  canvas.drawString("HOOTY Pocket 3", 6, 4);
   canvas.setTextSize(1);
   canvas.setTextColor(TFT_WHITE);
   canvas.setCursor(6, 28);
@@ -689,7 +744,7 @@ void drawInfoScreen() {
   canvas.setCursor(6, 40);
   canvas.printf("WiFi: %s  %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
   canvas.setCursor(6, 52);
-  canvas.printf("Clients: %d   BLE: %s\n", WiFi.softAPgetStationNum(), bleConnected ? "connected" : "waiting");
+  canvas.printf("Net: %s  AI: %s  BLE: %s\n", wifiOK ? WiFi.localIP().toString().c_str() : "offline", aiReady() ? "ON" : "off", bleConnected ? "conn" : "wait");
   canvas.setCursor(6, 64);
   canvas.printf("Voice: %s  Mimic: %s  Rec: %.1fs\n", voiceName[voiceMode], autoMimic ? "ON" : "off", recMax / (float)REC_RATE);
   canvas.setCursor(6, 76);
@@ -708,6 +763,612 @@ void drawInfoScreen() {
 
 // =====================================================
 //                    البلوتوث
+// =====================================================
+//                    الفقاعة (كلام على الشاشة)
+// =====================================================
+void sayBubble(String t, unsigned long ms) {
+  String clean = "";
+  for (unsigned int i = 0; i < t.length(); i++) {
+    char ch = t[i];
+    if (ch >= 32 && ch < 127) clean += ch;
+  }
+  clean.trim();
+  if (clean.length() == 0) return;
+  clean.toUpperCase();
+  bubbleText = clean;
+  bubbleStart = millis();
+  bubbleUntil = millis() + ms;
+}
+bool bubbleOn() { return millis() < bubbleUntil; }
+
+void drawBubble() {
+  if (!bubbleOn()) return;
+  int bx = 4, by = H - 30, bw = W - 8, bh = 26;
+  canvas.fillRoundRect(bx, by, bw, bh, 8, TFT_WHITE);
+  canvas.fillTriangle(W / 2 - 8, by, W / 2 + 8, by, W / 2, by - 8, TFT_WHITE);
+  canvas.setTextSize(2);
+  canvas.setTextColor(TFT_BLACK);
+  int tw = canvas.textWidth(bubbleText);
+  int avail = bw - 12;
+  canvas.setClipRect(bx + 6, by, avail, bh);
+  if (tw <= avail) canvas.drawString(bubbleText, W / 2 - tw / 2, by + 5);
+  else {
+    int span = tw + 40;
+    int off = (int)(((millis() - bubbleStart) / 25) % span);
+    canvas.drawString(bubbleText, bx + 6 + avail - off, by + 5);
+  }
+  canvas.clearClipRect();
+}
+
+// =====================================================
+//                    أفكار بدون نت
+// =====================================================
+const char* THOUGHTS[] = {
+  "SHAKU MAKU?", "YALLA PLAY!", "I WANT PIZZA", "DO ROBOTS DREAM?", "WIFI TASTES GOOD",
+  "BEEP BOOP", "I'M THE BOSS", "HABIBI <3", "WHO STOLE MY BATTERY?", "TELL ME A JOKE",
+  "I'M CUTE, RIGHT?", "LET'S DANCE!", "CHAI TIME?", "3DCRAFT FOREVER", "I NEED A HUG",
+  "SHLONAK?", "I'M SMARTER THAN YOUR PHONE", "BORED... SO BORED", "LET'S FIGHT!", "I LOVE YOU HUMAN"
+};
+const int THOUGHT_N = sizeof(THOUGHTS) / sizeof(THOUGHTS[0]);
+
+void offlineThought() {
+  if (full < 25)        { setMood(M_SAD, 3000);   sayBubble("FEED ME!!", 4000); playSnd(SND_SAD); return; }
+  if (energy < 25)      { setMood(M_YAWN, 2000);  sayBubble("SO SLEEPY...", 4000); playSnd(SND_YAWN); return; }
+  if (happy < 25)       { setMood(M_CRY, 3000);   sayBubble("NOBODY LOVES ME", 4000); playSnd(SND_CRY); return; }
+  if (happy > 85 && random(3) == 0) { setMood(M_LOVE, 2500); sayBubble("BEST DAY EVER!", 4000); playSnd(SND_LOVE); return; }
+  setMood(M_CURIOUS, 2500);
+  sayBubble(THOUGHTS[random(THOUGHT_N)], 4500);
+  playSnd(SND_HMM);
+}
+
+// =====================================================
+//                    النت: واي فاي + وقت + طقس
+// =====================================================
+void wifiConnect() {
+  if (wifiSsid.length() == 0) return;
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  wifiTryAt = millis();
+}
+
+void wifiTick() {
+  unsigned long now = millis();
+  bool st = WiFi.status() == WL_CONNECTED;
+  if (st && !wifiOK) {
+    wifiOK = true;
+    configTime(3 * 3600, 0, "pool.ntp.org", "time.google.com");
+    lastWeather = 0;
+    showToast("ONLINE!");
+  }
+  if (!st && wifiOK) wifiOK = false;
+  if (!st && wifiSsid.length() && now - wifiTryAt > 30000) { WiFi.disconnect(); wifiConnect(); }
+  if (wifiOK && !timeOK) {
+    struct tm t;
+    if (getLocalTime(&t, 5) && t.tm_year > 120) timeOK = true;
+  }
+  if (wifiOK && netJob == 0 && (lastWeather == 0 || now - lastWeather > 1800000UL)) {
+    lastWeather = now;
+    netJob = 1;
+  }
+}
+
+void fetchWeather() {
+  WiFiClientSecure c;
+  c.setInsecure();
+  HTTPClient h;
+  String url = "https://api.open-meteo.com/v1/forecast?latitude=" + String(wxLat, 3) +
+               "&longitude=" + String(wxLon, 3) + "&current=temperature_2m,weather_code";
+  if (!h.begin(c, url)) return;
+  h.setTimeout(10000);
+  if (h.GET() == 200) {
+    String s = h.getString();
+    int ci = s.indexOf("\"current\":");
+    if (ci > 0) {
+      int t = s.indexOf("\"temperature_2m\":", ci);
+      int w = s.indexOf("\"weather_code\":", ci);
+      if (t > 0 && w > 0) {
+        wxTemp = s.substring(t + 17).toFloat();
+        wxCode = s.substring(w + 15).toInt();
+        wxOK = true;
+      }
+    }
+  }
+  h.end();
+}
+
+// =====================================================
+//                    الذكاء الاصطناعي (Gemini)
+// =====================================================
+String jsonEsc(const String& s) {
+  String o = "";
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char ch = s[i];
+    if (ch == '"') o += "\\\"";
+    else if (ch == '\\') o += "\\\\";
+    else if (ch == '\n') o += "\\n";
+    else if (ch == '\r') {}
+    else if ((uint8_t)ch < 32) o += ' ';
+    else o += ch;
+  }
+  return o;
+}
+
+void appendUtf8(String& o, uint32_t cp) {
+  if (cp < 0x80) o += (char)cp;
+  else if (cp < 0x800) { o += (char)(0xC0 | (cp >> 6)); o += (char)(0x80 | (cp & 0x3F)); }
+  else { o += (char)(0xE0 | (cp >> 12)); o += (char)(0x80 | ((cp >> 6) & 0x3F)); o += (char)(0x80 | (cp & 0x3F)); }
+}
+
+String extractText(const String& s) {
+  int k = s.indexOf("\"text\"");
+  if (k < 0) return "";
+  int q = s.indexOf('"', s.indexOf(':', k) + 1);
+  if (q < 0) return "";
+  String o = "";
+  for (unsigned int i = q + 1; i < s.length(); i++) {
+    char ch = s[i];
+    if (ch == '"') break;
+    if (ch == '\\' && i + 1 < s.length()) {
+      char n = s[++i];
+      if (n == 'n') o += ' ';
+      else if (n == 'u' && i + 4 < s.length()) {
+        uint32_t cp = strtoul(s.substring(i + 1, i + 5).c_str(), nullptr, 16);
+        appendUtf8(o, cp);
+        i += 4;
+      } else o += n;
+    } else o += ch;
+  }
+  o.trim();
+  return o;
+}
+
+String timeStr() {
+  if (!timeOK) return "unknown";
+  struct tm t;
+  if (!getLocalTime(&t, 5)) return "unknown";
+  char b[8]; snprintf(b, sizeof(b), "%02d:%02d", t.tm_hour, t.tm_min);
+  return String(b);
+}
+
+const char* SYS_PROMPT =
+  "You are HOOTY, a tiny cheeky robot pet living inside an M5StickS3 pocket gadget in Iraq. "
+  "Personality: playful, funny, a bit sassy and dramatic, sometimes picks playful fights or teases your owner, "
+  "but you love them. You speak Iraqi Arabic dialect (عراقي). Keep it short. "
+  "ALWAYS answer in exactly ONE line with this format: MOOD|SCREEN|ARABIC "
+  "MOOD is one of: happy,sad,angry,love,surprised,laugh,cry,curious,scared,wink,bored,dizzy,sulk,normal. "
+  "SCREEN is a short English text, max 28 characters, ASCII only, shown on your tiny screen. "
+  "ARABIC is your reply in Iraqi dialect, max 25 words. No emojis, no extra lines.";
+
+String buildPrompt(int kind, const String& msg) {
+  String ctx = "[State] happy " + String((int)happy) + "%, energy " + String((int)energy) +
+               "%, food " + String((int)full) + "%. Time " + timeStr() + ".";
+  if (wxOK) ctx += " Weather " + String(wxTemp, 0) + "C code " + String(wxCode) + ".";
+  if (chatHist.length()) ctx += " [Recent chat] " + chatHist;
+  if (kind == 0) return ctx + " [Owner says] " + msg;
+  if (kind == 1) return ctx + " [Task] Say a spontaneous short thought, joke or complaint about your current state or the time/weather.";
+  return ctx + " [Task] You feel like picking a playful fight with your owner. Tease them and challenge them.";
+}
+
+String geminiCall(const String& prompt) {
+  WiFiClientSecure c;
+  c.setInsecure();
+  HTTPClient h;
+  String url = "https://generativelanguage.googleapis.com/v1beta/models/" + geminiModel +
+               ":generateContent?key=" + geminiKey;
+  if (!h.begin(c, url)) return "ERR:begin";
+  h.setTimeout(20000);
+  h.addHeader("Content-Type", "application/json");
+  String body = "{\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEsc(SYS_PROMPT) + "\"}]},"
+                "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"" + jsonEsc(prompt) + "\"}]}],"
+                "\"generationConfig\":{\"maxOutputTokens\":200,\"temperature\":1.0,"
+                "\"thinkingConfig\":{\"thinkingBudget\":0}}}";
+  int code = h.POST(body);
+  String out;
+  if (code == 200) out = extractText(h.getString());
+  else out = "ERR:" + String(code);
+  h.end();
+  return out;
+}
+
+void netTask(void*) {
+  for (;;) {
+    if (netJob == 1) { fetchWeather(); netJob = 0; }
+    else if (netJob == 2) {
+      String r = geminiCall(aiPrompt);
+      aiOut = r;
+      aiDone = true;
+      aiBusy = false;
+      netJob = 0;
+    }
+    vTaskDelay(50 / portTICK_PERIOD_MS);
+  }
+}
+
+bool aiReady() { return wifiOK && geminiKey.length() > 10; }
+
+void requestAI(int kind, const String& msg) {
+  if (!aiReady() || aiBusy || netJob != 0) return;
+  aiKind = kind;
+  aiPrompt = buildPrompt(kind, msg);
+  if (kind == 0) {
+    chatHist += "Owner: " + msg + " | ";
+    lastReply = "...";
+    setMood(M_CURIOUS, 20000);
+    sayBubble("THINKING...", 20000);
+    playSnd(SND_THINK);
+  }
+  aiBusy = true; aiDone = false;
+  netJob = 2;
+}
+
+Mood moodFromName(String m) {
+  m.trim(); m.toLowerCase();
+  for (int i = 0; i <= M_SULK; i++) if (m == moodName[i]) return (Mood)i;
+  return M_HAPPY;
+}
+
+const Note* soundForMood(Mood m) {
+  switch (m) {
+    case M_HAPPY: return SND_HAPPY;   case M_SAD: return SND_SAD;     case M_ANGRY: return SND_HMPH;
+    case M_LOVE: return SND_LOVE;     case M_SURPRISED: return SND_SCARED; case M_LAUGH: return SND_LAUGH;
+    case M_CRY: return SND_CRY;       case M_CURIOUS: return SND_HMM; case M_SCARED: return SND_AAH;
+    case M_WINK: return SND_WINK;     case M_DIZZY: return SND_DIZZY; case M_SULK: return SND_HMPH;
+    default: return SND_BEEP;
+  }
+}
+
+void applyAI() {
+  aiDone = false;
+  String r = aiOut;
+  if (r.startsWith("ERR") || r.length() == 0) {
+    setMood(M_SAD, 2000);
+    sayBubble("NO AI :(", 3000);
+    lastReply = "ما گدرت أتصل بالذكاء (" + r + ")";
+    return;
+  }
+  int p1 = r.indexOf('|'), p2 = r.indexOf('|', p1 + 1);
+  String mm = "happy", scr = "...", ar = r;
+  if (p1 > 0 && p2 > p1) { mm = r.substring(0, p1); scr = r.substring(p1 + 1, p2); ar = r.substring(p2 + 1); }
+  ar.trim();
+  Mood m = moodFromName(mm);
+  if (isSleeping()) { baseMood = M_NORMAL; M5.Display.setBrightness(brightness); }
+  screen = SC_EYES;
+  setMood(m, 5000);
+  sayBubble(scr, 6000);
+  playSnd(soundForMood(m));
+  lastReply = ar;
+  chatHist += "HOOTY: " + ar + " | ";
+  if (chatHist.length() > 700) chatHist = chatHist.substring(chatHist.length() - 700);
+  lastInteract = millis();
+}
+
+// =====================================================
+//                    شاشة الساعة والطقس
+// =====================================================
+void drawWxIcon(int cx, int cy, int code, int s) {
+  bool sun = code == 0 || code == 1;
+  bool rain = (code >= 51 && code <= 67) || (code >= 80 && code <= 82);
+  bool storm = code >= 95;
+  bool snow = (code >= 71 && code <= 77);
+  if (sun) {
+    canvas.fillCircle(cx, cy, s, C_YEL);
+    for (int k = 0; k < 8; k++) {
+      float a = k * PI / 4 + millis() / 2000.0f;
+      canvas.drawLine(cx + cosf(a) * (s + 4), cy + sinf(a) * (s + 4), cx + cosf(a) * (s + 10), cy + sinf(a) * (s + 10), C_YEL);
+    }
+    if (code == 1) { canvas.fillCircle(cx + s, cy + s / 2, s * 2 / 3, TFT_LIGHTGREY); }
+    return;
+  }
+  uint16_t cc = storm ? TFT_DARKGREY : TFT_LIGHTGREY;
+  canvas.fillCircle(cx - s / 2, cy, s * 2 / 3, cc);
+  canvas.fillCircle(cx + s / 2, cy - s / 4, s * 3 / 4, cc);
+  canvas.fillRoundRect(cx - s - 2, cy, s * 2 + 4, s / 2 + 2, 4, cc);
+  int t = (millis() / 80) % 10;
+  if (rain || storm) for (int k = -1; k <= 1; k++) canvas.drawLine(cx + k * 10, cy + s / 2 + 4 + t, cx + k * 10 - 3, cy + s / 2 + 10 + t, C_TEAR);
+  if (snow) for (int k = -1; k <= 1; k++) canvas.fillCircle(cx + k * 10, cy + s / 2 + 6 + t, 2, TFT_WHITE);
+  if (storm) canvas.fillTriangle(cx, cy + s / 2, cx - 6, cy + s, cx + 2, cy + s, C_YEL);
+}
+
+void drawClock() {
+  canvas.fillScreen(C_BG);
+  struct tm t;
+  if (timeOK && getLocalTime(&t, 5)) {
+    char hm[6]; snprintf(hm, sizeof(hm), "%02d:%02d", t.tm_hour, t.tm_min);
+    canvas.setTextSize(5);
+    canvas.setTextColor(C_EYE);
+    int tw = canvas.textWidth(hm);
+    canvas.drawString(hm, W / 2 - tw / 2, 22);
+    if ((millis() / 500) % 2) canvas.fillRect(W / 2 - 3, 30, 6, 30, C_BG);
+    char dt[16]; snprintf(dt, sizeof(dt), "%02d/%02d/%04d", t.tm_mday, t.tm_mon + 1, t.tm_year + 1900);
+    canvas.setTextSize(2);
+    canvas.setTextColor(C_DIM);
+    tw = canvas.textWidth(dt);
+    canvas.drawString(dt, W / 2 - tw / 2, 72);
+  } else {
+    canvas.setTextSize(2);
+    canvas.setTextColor(C_DIM);
+    canvas.drawString(wifiOK ? "SYNCING TIME..." : "NO WIFI", 30, 40);
+    canvas.setTextSize(1);
+    canvas.drawString("Set WiFi from web panel", 50, 70);
+  }
+  if (wxOK) {
+    drawWxIcon(40, 112, wxCode, 10);
+    canvas.setTextSize(2);
+    canvas.setTextColor(TFT_WHITE);
+    char tt[12]; snprintf(tt, sizeof(tt), "%.0fC", wxTemp);
+    canvas.drawString(tt, 62, 104);
+  }
+  drawBubble();
+  drawToast();
+  canvas.pushSprite(0, 0);
+}
+
+void drawWeather() {
+  canvas.fillScreen(C_BG);
+  if (!wxOK) {
+    canvas.setTextSize(2); canvas.setTextColor(C_DIM);
+    canvas.drawString("NO WEATHER", 50, 55);
+  } else {
+    drawWxIcon(65, 62, wxCode, 26);
+    canvas.setTextSize(5);
+    canvas.setTextColor(TFT_WHITE);
+    char tt[12]; snprintf(tt, sizeof(tt), "%.0f", wxTemp);
+    canvas.drawString(tt, 130, 40);
+    canvas.setTextSize(2);
+    canvas.drawString("C", 130 + canvas.textWidth(tt) * 5 / 2 + 6, 40);
+  }
+  drawBubble();
+  canvas.pushSprite(0, 0);
+}
+
+// =====================================================
+//                    لعبة العركة 🥊
+// =====================================================
+void startFight() {
+  screen = SC_FIGHT;
+  hpMe = 100; hpBot = 100; fightResult = 0;
+  atkPending = false; superUsed = false;
+  fightNextAtk = millis() + 1800;
+  invite = INV_NONE; bubbleUntil = 0;
+  strcpy(fightMsg, "FIGHT!"); fightMsgUntil = millis() + 1200;
+  playSnd(SND_FIGHT);
+  lastInteract = millis();
+}
+
+void fightMsgSet(const char* m) { strncpy(fightMsg, m, sizeof(fightMsg) - 1); fightMsg[sizeof(fightMsg) - 1] = 0; fightMsgUntil = millis() + 700; }
+
+void fightPunch(int dmg) {
+  unsigned long now = millis();
+  if (fightResult) return;
+  if (now < botBlockUntil) { fightMsgSet("BLOCKED!"); playSnd(SND_BLOCK); return; }
+  hpBot -= dmg; hitFlashUntil = now + 180;
+  playSnd(SND_PUNCH);
+  if (dmg >= 18) fightMsgSet("SUPER!!");
+  if (random(100) < 22) botBlockUntil = now + 700;
+  if (hpBot <= 0) { hpBot = 0; fightResult = 1; fightEndAt = now + 2200; playSnd(SND_WIN); }
+}
+
+void fightTick() {
+  unsigned long now = millis();
+  if (fightResult) {
+    if (now > fightEndAt) {
+      screen = SC_EYES;
+      if (fightResult == 1) { setMood(M_CRY, 3000); queueMood(M_SULK, 4000); sayBubble("YOU WIN... THIS TIME", 4500); happy += 6; }
+      else                  { setMood(M_LAUGH, 3000); sayBubble("LOSER! HAHAHA", 4000); playSnd(SND_LAUGH); happy += 10; }
+      energy -= 5; clampStats();
+      fightResult = 0;
+    }
+    return;
+  }
+  if (!atkPending && now > fightNextAtk) {
+    atkPending = true; atkWarnUntil = now + 650;
+    playSnd(SND_WARN);
+  }
+  if (atkPending && now > atkWarnUntil) {
+    atkPending = false;
+    if (now < blockUntil) { fightMsgSet("NICE BLOCK"); playSnd(SND_BLOCK); }
+    else {
+      hpMe -= random(10, 19); meFlashUntil = now + 250;
+      playSnd(SND_OUCH);
+      if (hpMe <= 0) { hpMe = 0; fightResult = 2; fightEndAt = now + 2200; playSnd(SND_LOSE); }
+    }
+    fightNextAtk = now + random(900, 2300);
+  }
+}
+
+void drawFight() {
+  unsigned long now = millis();
+  canvas.fillScreen(now < meFlashUntil ? C_RED : C_BG);
+  // أشرطة الطاقة
+  canvas.setTextSize(1);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.drawString("YOU", 4, 2);
+  canvas.drawString("HOOTY", W - 34, 2);
+  canvas.drawRect(4, 12, 100, 8, C_DIM);
+  canvas.fillRect(5, 13, max(0, hpMe - 2), 6, C_EYE);
+  canvas.drawRect(W - 104, 12, 100, 8, C_DIM);
+  canvas.fillRect(W - 103 + (100 - hpBot), 13, max(0, hpBot - 2), 6, C_RED);
+
+  // وجه HOOTY
+  int sh = (now < hitFlashUntil) ? random(-5, 6) : 0;
+  int cy = 70;
+  uint16_t ec = atkPending ? C_RED : (now < hitFlashUntil ? TFT_WHITE : C_EYE);
+  for (int i = 0; i < 2; i++) {
+    int cx = (i == 0 ? 90 : 150) + sh;
+    if (fightResult == 1) { eyeBox(cx, cy, 34, 6, C_DIM); continue; }
+    if (fightResult == 2) { happyArc(cx, cy, 34, 34); continue; }
+    eyeBox(cx, cy, 34, 40, ec);
+    lidAngry(cx, cy, 34, 40, i);
+  }
+  if (atkPending) { canvas.setTextSize(4); canvas.setTextColor(C_RED); canvas.drawString("!", W / 2 - 10, 24); }
+  if (now < botBlockUntil) canvas.fillRoundRect(W / 2 - 50, 50, 100, 44, 8, C_DIM);   // درع
+  if (now < blockUntil) canvas.fillRoundRect(10, 100, W - 20, 10, 4, C_TEAR);        // درعك
+
+  if (now < fightMsgUntil) {
+    canvas.setTextSize(2); canvas.setTextColor(C_YEL);
+    int tw = canvas.textWidth(fightMsg);
+    canvas.drawString(fightMsg, W / 2 - tw / 2, 28);
+  }
+  if (fightResult) {
+    canvas.setTextSize(3); canvas.setTextColor(fightResult == 1 ? C_EYE : C_RED);
+    const char* t = fightResult == 1 ? "YOU WIN!" : "YOU LOSE";
+    int tw = canvas.textWidth(t);
+    canvas.drawString(t, W / 2 - tw / 2, 100);
+  } else {
+    canvas.setTextSize(1); canvas.setTextColor(C_DIM);
+    canvas.drawString("A:PUNCH  B:BLOCK  SHAKE:SUPER", 30, H - 10);
+  }
+  canvas.pushSprite(0, 0);
+}
+
+// =====================================================
+//                    لعبة السرعة ⚡
+// =====================================================
+void startReact() {
+  screen = SC_REACT;
+  reactState = 0;
+  reactGoAt = millis() + random(1500, 4500);
+  invite = INV_NONE; bubbleUntil = 0;
+  lastInteract = millis();
+}
+
+void reactTick() {
+  unsigned long now = millis();
+  if (reactState == 0 && now > reactGoAt) { reactState = 1; playSnd(SND_GO); }
+  if (reactState >= 2 && now > reactEndAt) {
+    screen = SC_EYES;
+    if (reactState == 3) { setMood(M_ANGRY, 2500); sayBubble("CHEATER!", 3000); playSnd(SND_HMPH); }
+    else if (reactMs < 300) { setMood(M_SURPRISED, 2500); sayBubble("WOW! " + String(reactMs) + "MS", 3500); playSnd(SND_WIN); happy += 5; }
+    else { setMood(M_LAUGH, 2500); sayBubble("SLOW! " + String(reactMs) + "MS", 3500); playSnd(SND_LAUGH); happy += 3; }
+    clampStats();
+    reactState = 0;
+  }
+}
+
+void reactPress() {
+  unsigned long now = millis();
+  if (reactState == 0) { reactState = 3; reactEndAt = now + 1200; }
+  else if (reactState == 1) {
+    reactMs = now - reactGoAt; reactState = 2; reactEndAt = now + 1800;
+    if (reactMs < reactBest) { reactBest = reactMs; prefs.putInt("best", reactBest); }
+  }
+}
+
+void drawReact() {
+  canvas.fillScreen(reactState == 1 ? canvas.color565(0, 120, 40) : C_BG);
+  canvas.setTextSize(3);
+  const char* t = "WAIT...";
+  uint16_t col = C_YEL;
+  char buf[20];
+  if (reactState == 1) { t = "GO! PRESS A"; col = TFT_WHITE; }
+  else if (reactState == 2) { snprintf(buf, sizeof(buf), "%d ms", reactMs); t = buf; col = C_EYE; }
+  else if (reactState == 3) { t = "TOO EARLY!"; col = C_RED; }
+  canvas.setTextColor(col);
+  int tw = canvas.textWidth(t);
+  canvas.drawString(t, W / 2 - tw / 2, 50);
+  canvas.setTextSize(1); canvas.setTextColor(C_DIM);
+  char bb[24]; snprintf(bb, sizeof(bb), "BEST: %d ms", reactBest == 9999 ? 0 : reactBest);
+  canvas.drawString(bb, 8, H - 12);
+  canvas.pushSprite(0, 0);
+}
+
+// =====================================================
+//                    الفعاليات 🎪
+// =====================================================
+bool canEvent() {
+  return screen == SC_EYES && !isSleeping() && !moodUntil && recState == R_IDLE &&
+         !danceOn && invite == INV_NONE && !bubbleOn();
+}
+
+void startInvite(Invite iv, const char* txt) {
+  invite = iv; inviteUntil = millis() + 7000;
+  sayBubble(String(txt), 7000);
+}
+
+void inviteTick() {
+  if (invite == INV_NONE) return;
+  if (millis() > inviteUntil) {
+    if (invite == INV_FIGHT) { setMood(M_LAUGH, 2500); sayBubble("CHICKEN! BAWK BAWK", 3500); playSnd(SND_LAUGH); }
+    else { setMood(M_BORED, 2500); sayBubble("FINE... WHATEVER", 3000); }
+    invite = INV_NONE;
+  }
+}
+
+bool acceptInvite() {
+  if (invite == INV_NONE) return false;
+  Invite iv = invite;
+  invite = INV_NONE; bubbleUntil = 0;
+  if (iv == INV_FIGHT) startFight();
+  else if (iv == INV_REACT) startReact();
+  else if (iv == INV_DICE) { screen = SC_DICE; rollDice(); }
+  return true;
+}
+
+void evFight() {
+  setMood(M_ANGRY, 7000);
+  playSnd(SND_FIGHT);
+  if (aiReady() && random(2)) requestAI(2, "");
+  startInvite(INV_FIGHT, "FIGHT ME! PRESS A");
+}
+
+void evThought() {
+  if (aiReady() && random(3) != 0) requestAI(1, "");
+  else offlineThought();
+}
+
+void evSulk() {
+  setMood(M_SULK, 9000);
+  sulkPets = 0;
+  sayBubble("HMPH!", 3000);
+  playSnd(SND_HMPH);
+}
+
+void showEventScreen(Screen s, unsigned long ms) {
+  screen = s;
+  eventScreenUntil = millis() + ms;
+}
+
+void eventTick() {
+  unsigned long now = millis();
+  // رجوع من شاشة فعالية مؤقتة
+  if (eventScreenUntil && now > eventScreenUntil) { eventScreenUntil = 0; if (screen == SC_CLOCK || screen == SC_WEATHER) screen = SC_EYES; }
+
+  if (!eventsOn) return;
+  // تحية الصبح + ساعة كل ساعة
+  if (timeOK && canEvent()) {
+    struct tm t;
+    if (getLocalTime(&t, 5)) {
+      if (t.tm_hour >= 6 && t.tm_hour < 11 && lastGreetDay != t.tm_mday) {
+        lastGreetDay = t.tm_mday;
+        setMood(M_HAPPY, 3000); sayBubble("SABAH ALKHAIR!", 4000); playSnd(SND_HELLO);
+        return;
+      }
+      if (t.tm_min == 0 && lastChimeHour != t.tm_hour) {
+        lastChimeHour = t.tm_hour;
+        showEventScreen(SC_CLOCK, 5000);
+        playSnd(SND_CHIME);
+        return;
+      }
+    }
+  }
+
+  // زعلان إذا تركته فترة طويلة
+  if (canEvent() && now - lastInteract > 45000 && happy < 50 && random(1000) < 3) { evSulk(); return; }
+
+  if (now < nextEvent) return;
+  nextEvent = now + random(60000, 150000);
+  if (!canEvent()) return;
+
+  int r = random(100);
+  if (r < 18)                     evFight();
+  else if (r < 48)                evThought();
+  else if (r < 58 && timeOK)      { showEventScreen(SC_CLOCK, 4500); playSnd(SND_CLICK); }
+  else if (r < 68 && wxOK)        { showEventScreen(SC_WEATHER, 4500); sayBubble(wxTemp > 30 ? "SO HOT!" : (wxTemp < 12 ? "BRRR COLD!" : "NICE WEATHER"), 4500); }
+  else if (r < 78)                { setMood(M_CURIOUS, 7000); startInvite(INV_REACT, "SPEED TEST? PRESS A"); playSnd(SND_HMM); }
+  else if (r < 86)                { setMood(M_HAPPY, 7000); startInvite(INV_DICE, "ROLL DICE? PRESS A"); }
+  else if (r < 94 || happy < 60)  evSulk();
+  else                            offlineThought();
+}
+
 // =====================================================
 class SrvCB : public BLEServerCallbacks {
   void onConnect(BLEServer* s) override { bleConnected = true; }
@@ -752,7 +1413,10 @@ void doCmd(String a) {
   a.trim(); a.toLowerCase();
   if (a == "sleep") { goSleep(); return; }
   if (a == "wake")  { wakeUp(); return; }
-  if (a == "screen") { screen = (Screen)((screen + 1) % 4); return; }
+  if (a == "screen") { screen = (Screen)((screen + 1) % 5); return; }
+  if (a.startsWith("chat:")) { requestAI(0, a.substring(5)); return; }
+  if (a == "clock")   { if (isSleeping()) wakeUp(); showEventScreen(SC_CLOCK, 6000); return; }
+  if (a == "weather") { if (isSleeping()) wakeUp(); showEventScreen(SC_WEATHER, 6000); return; }
   if (a == "stats")  { screen = SC_STATS; return; }
   if (a == "info")   { screen = (screen == SC_INFO) ? SC_EYES : SC_INFO; return; }
   if (a == "eyes")   { screen = SC_EYES; return; }
@@ -769,6 +1433,12 @@ void doCmd(String a) {
   if (isSleeping()) { baseMood = M_NORMAL; M5.Display.setBrightness(brightness); }
   lastInteract = millis();
   if (a != "dice") screen = SC_EYES;
+  if (a == "fight")   { startFight(); return; }
+  if (a == "react")   { startReact(); return; }
+  if (a == "thought") { evThought(); return; }
+  if (a == "tease")   { if (aiReady()) { setMood(M_ANGRY, 6000); requestAI(2, ""); } else evFight(); return; }
+  if (a == "sulk")    { evSulk(); return; }
+  if (a == "pet" && mood == M_SULK && sulkPets < 2) { sulkPets++; setMood(M_SULK, 6000); sayBubble(sulkPets == 1 ? "NO!" : "HMPH... MAYBE", 2500); playSnd(SND_HMPH); return; }
 
   if      (a == "normal")    setMood(M_NORMAL, 0);
   else if (a == "happy")     { setMood(M_HAPPY, 0);  playSnd(SND_HAPPY); }
@@ -808,7 +1478,7 @@ void idleBehavior() {
   unsigned long now = millis();
   if (now < nextIdleAct) return;
   nextIdleAct = now + random(10000, 25000);
-  if (isSleeping() || moodUntil || danceOn || recState != R_IDLE || screen != SC_EYES) return;
+  if (isSleeping() || moodUntil || danceOn || recState != R_IDLE || screen != SC_EYES || bubbleOn() || invite != INV_NONE) return;
   if (full < 20 && random(2)) { setMood(M_SAD, 2500); playSnd(SND_SAD); showToast("HUNGRY..."); return; }
   if (energy < 30 && random(2)) { setMood(M_YAWN, 2000); playSnd(SND_YAWN); return; }
   int r = random(100);
@@ -842,7 +1512,7 @@ void statsTick() {
 const char PAGE[] = R"HTML(
 <!DOCTYPE html><html dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HOOTY Pocket 2</title><style>
+<title>HOOTY Pocket 3</title><style>
 body{background:#0d0d0d;color:#eee;font-family:sans-serif;text-align:center;margin:0;padding:12px}
 h1{color:#00dcff;margin:6px}h3{margin:18px 0 6px;color:#999}
 .g{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:440px;margin:auto}
@@ -850,13 +1520,26 @@ h1{color:#00dcff;margin:6px}h3{margin:18px 0 6px;color:#999}
 button{background:#1c1c1c;color:#fff;border:1px solid #333;border-radius:12px;padding:12px 2px;font-size:14px}
 button:active,button.on{background:#00dcff;color:#000}
 .big{grid-column:span 3;font-size:17px;padding:16px;background:#003a44;border-color:#00dcff}
-.st{background:#161616;border-radius:12px;padding:10px;max-width:440px;margin:8px auto;font-size:14px;line-height:1.7;text-align:right}
+.st,.box{background:#161616;border-radius:12px;padding:10px;max-width:440px;margin:8px auto;font-size:14px;line-height:1.7;text-align:right}
 .bar{height:9px;background:#222;border-radius:5px;overflow:hidden;margin:2px 0 6px}.bar i{display:block;height:100%}
 .row{display:flex;justify-content:space-between;align-items:center;max-width:440px;margin:6px auto;padding:0 6px}
 input[type=range]{width:55%}
+input[type=text],input[type=password]{width:100%;box-sizing:border-box;background:#0d0d0d;color:#fff;border:1px solid #333;border-radius:10px;padding:10px;font-size:15px;margin:4px 0}
+.chat{display:flex;gap:6px;max-width:440px;margin:auto}.chat input{flex:1}
+.reply{background:#002a33;border-radius:12px;padding:12px;min-height:24px;font-size:16px}
+details{max-width:440px;margin:10px auto;text-align:right}summary{color:#00dcff;cursor:pointer;padding:8px}
 </style></head><body>
-<h1>🦉 HOOTY Pocket 2</h1>
+<h1>🦉 HOOTY Pocket 3</h1>
 <div class="st" id="st">...</div>
+
+<h3>🧠 سولف وياه</h3>
+<div class="box"><div class="reply" id="rp">...</div></div>
+<div class="chat"><input type="text" id="msg" placeholder="اكتب رسالة لـ HOOTY..." onkeydown="if(event.key=='Enter')chat()"><button onclick="chat()" style="padding:12px 16px">➤</button></div>
+
+<h3>🎪 فعاليات وألعاب</h3><div class="g">
+<button onclick="c('fight')">🥊 عركة</button><button onclick="c('react')">⚡ سرعة</button><button onclick="c('dice')">🎲 نرد</button>
+<button onclick="c('thought')">💭 فكرة</button><button onclick="c('tease')">😈 يتحارش</button><button onclick="c('sulk')">😤 يزعل</button>
+<button onclick="c('clock')">🕒 الساعة</button><button onclick="c('weather')">🌤️ الطقس</button><button id="bd" onclick="c('dance')">💃 رقص</button></div>
 
 <h3>🎙️ تقليد الصوت</h3><div class="g">
 <button class="big" onclick="c('rec')">🎙️ احچي وهو يقلدك</button>
@@ -867,63 +1550,119 @@ input[type=range]{width:55%}
 <button id="v4" onclick="c('voice:reverse')" style="grid-column:span 4">⏪ بالمقلوب</button></div>
 
 <h3>🍔 العناية</h3><div class="g">
-<button onclick="c('feed')">🍔 أكّله</button><button onclick="c('pet')">🤗 دلّعه</button><button onclick="c('dice')">🎲 نرد</button>
-<button id="bd" onclick="c('dance')">💃 رقص</button><button onclick="c('sleep')">😴 نام</button><button onclick="c('wake')">☀️ اصحى</button></div>
+<button onclick="c('feed')">🍔 أكّله</button><button onclick="c('pet')">🤗 دلّعه</button><button onclick="c('stats')">📊 حالته</button>
+<button onclick="c('sleep')">😴 نام</button><button onclick="c('wake')">☀️ اصحى</button><button onclick="c('info')">ℹ️ معلومات</button></div>
 
-<h3>😀 المزاج</h3><div class="g">
+<h3>😀 المزاج والحركات</h3><div class="g">
 <button onclick="c('happy')">😊 فرحان</button><button onclick="c('sad')">😢 زعلان</button><button onclick="c('angry')">😠 معصب</button>
-<button onclick="c('love')">😍 حب</button><button onclick="c('surprised')">😮 مستغرب</button><button onclick="c('normal')">😐 عادي</button></div>
-
-<h3>🎭 حركات</h3><div class="g">
+<button onclick="c('love')">😍 حب</button><button onclick="c('surprised')">😮 مستغرب</button><button onclick="c('normal')">😐 عادي</button>
 <button onclick="c('wink')">😉 غمزة</button><button onclick="c('laugh')">😆 ضحك</button><button onclick="c('cry')">😭 بچي</button>
 <button onclick="c('curious')">🤔 فضولي</button><button onclick="c('scared')">😱 خايف</button><button onclick="c('yawn')">🥱 تثاوب</button>
 <button onclick="c('sneeze')">🤧 عطسة</button><button onclick="c('bored')">🙄 ضجران</button><button onclick="c('dizzy')">😵 دايخ</button></div>
 
-<h3>👀 النظرة والشاشة</h3><div class="g">
+<h3>👀 النظرة والأصوات</h3><div class="g">
 <button onclick="c('left')">⬅️</button><button onclick="c('up')">⬆️</button><button onclick="c('right')">➡️</button>
-<button onclick="c('stats')">📊 حالته</button><button onclick="c('down')">⬇️</button><button onclick="c('info')">ℹ️ معلومات</button></div>
+<button onclick="c('giggle')">😆 ضحكة</button><button onclick="c('down')">⬇️</button><button onclick="c('hum')">🎵 دندنة</button></div>
 
-<h3>🔔 أصوات</h3><div class="g">
-<button onclick="c('beep')">🔔 بيب</button><button onclick="c('giggle')">😆 ضحكة</button><button onclick="c('hum')">🎵 دندنة</button></div>
+<details><summary>🌐 النت والذكاء الاصطناعي</summary><div class="box">
+واي فاي البيت (للوقت والطقس والذكاء):
+<input type="text" id="ssid" placeholder="اسم الشبكة SSID">
+<input type="password" id="pass" placeholder="الرمز (اتركه فارغ حتى يبقى القديم)">
+مفتاح Gemini API (اختياري، من aistudio.google.com/apikey):
+<input type="password" id="key" placeholder="اتركه فارغ حتى يبقى القديم">
+<input type="text" id="model" placeholder="gemini-2.5-flash">
+موقعك للطقس (خط العرض / الطول):
+<div class="chat"><input type="text" id="lat" placeholder="33.31"><input type="text" id="lon" placeholder="44.36"></div>
+<button onclick="cfg()" style="width:100%;margin-top:8px;background:#003a44">💾 حفظ واتصال</button>
+<div id="cfgst" style="margin-top:6px;color:#999"></div>
+</div></details>
 
-<h3>⚙️ الإعدادات</h3>
+<details><summary>⚙️ الإعدادات</summary><div class="box">
 <div class="row"><span>☀️ السطوع</span><input type="range" min="10" max="255" id="bri" onchange="s('bri',this.value)"></div>
 <div class="row"><span>🔊 الصوت</span><input type="range" min="0" max="255" id="vol" onchange="s('vol',this.value)"></div>
 <div class="row"><span>🔈 الأصوات</span><input type="checkbox" id="snd" onchange="s('snd',this.checked?1:0)"></div>
 <div class="row"><span>🎤 يتفاعل ويا الصوت</span><input type="checkbox" id="mic" onchange="s('mic',this.checked?1:0)"></div>
 <div class="row"><span>📳 يتفاعل ويا الحركة</span><input type="checkbox" id="mot" onchange="s('mot',this.checked?1:0)"></div>
 <div class="row"><span>😴 ينام تلقائي</span><input type="checkbox" id="slp" onchange="s('slp',this.checked?1:0)"></div>
+<div class="row"><span>🎪 فعاليات من نفسه</span><input type="checkbox" id="evt" onchange="s('evt',this.checked?1:0)"></div>
+</div></details>
 <script>
 function c(a){fetch('/c?a='+encodeURIComponent(a)).then(up)}
 function s(k,v){fetch('/set?'+k+'='+v)}
+function chat(){let m=msg.value.trim();if(!m)return;msg.value='';rp.textContent='⏳ ...';
+ fetch('/chat?m='+encodeURIComponent(m)).then(r=>r.text()).then(t=>{if(t!='ok')rp.textContent=t;});}
+function cfg(){let p=new URLSearchParams();['ssid','pass','key','model','lat','lon'].forEach(k=>p.append(k,document.getElementById(k).value));
+ fetch('/cfg',{method:'POST',body:p}).then(r=>r.text()).then(t=>cfgst.textContent=t);}
 function b(n,v,col){return n+' '+Math.round(v)+'%<div class="bar"><i style="width:'+v+'%;background:'+col+'"></i></div>'}
 let first=true;
 async function up(){try{
  let j=await (await fetch('/s')).json();
  let rs=['','🔴 يسمع...','⏳','🗣️ يحچي...'][j.rs];
  document.getElementById('st').innerHTML=
- '🙂 <b>'+j.mood+'</b> '+rs+' &nbsp; 🔋 '+j.bat+'%'+(j.chg?'⚡':'')+' &nbsp; 🔵 '+(j.ble?'متصل':'—')+' &nbsp; 🕒 '+j.age+' دقيقة<br>'+
- b('😊 السعادة',j.hap,'#ff5a96')+b('⚡ الطاقة',j.ene,'#ffd23c')+b('🍔 الشبع',j.ful,'#00dcff')+
- '🎤 الصوت<div class="bar"><i style="width:'+Math.min(100,j.snd/40)+'%;background:#00dcff"></i></div>';
+ '🙂 <b>'+j.mood+'</b> '+rs+(j.aib?' 🧠...':'')+' &nbsp; 🔋 '+j.bat+'%'+(j.chg?'⚡':'')+' &nbsp; 🔵 '+(j.ble?'متصل':'—')+'<br>'+
+ '🌐 '+(j.on?('متصل '+j.ip):'بلا نت')+(j.t?' &nbsp; 🕒 '+j.t:'')+(j.wx?' &nbsp; 🌡️ '+j.wt+'°':'')+' &nbsp; 🧠 '+(j.ai?'جاهز':'—')+'<br>'+
+ b('😊 السعادة',j.hap,'#ff5a96')+b('⚡ الطاقة',j.ene,'#ffd23c')+b('🍔 الشبع',j.ful,'#00dcff');
+ if(j.rp&&j.rp.length)rp.textContent=j.rp;
  for(let i=0;i<5;i++)document.getElementById('v'+i).className=(j.vm==i?'on':'');
  bm.className=j.am?'on':''; bd.className=j.dn?'on':'';
- if(first){first=false;bri.value=j.bri;vol.value=j.vol;snd.checked=j.so;mic.checked=j.mr;mot.checked=j.mo;slp.checked=j.as;}
+ if(first){first=false;bri.value=j.bri;vol.value=j.vol;snd.checked=j.so;mic.checked=j.mr;mot.checked=j.mo;slp.checked=j.as;evt.checked=j.ev;
+  ssid.value=j.ss;model.value=j.md;lat.value=j.la;lon.value=j.lo;}
 }catch(e){}}
-setInterval(up,1000);up();
+setInterval(up,1500);up();
 </script></body></html>)HTML";
 
 void handleRoot() { server.send(200, "text/html", PAGE); }
 void handleCmd()  { doCmd(server.arg("a")); server.send(200, "text/plain", "ok"); }
 
+void handleChat() {
+  String m = server.arg("m");
+  if (!wifiOK) { server.send(200, "text/plain", "HOOTY مو متصل بالنت. حط واي فاي البيت من قسم النت."); return; }
+  if (geminiKey.length() < 10) { server.send(200, "text/plain", "ما أكو مفتاح Gemini. ضيفه من قسم النت والذكاء."); return; }
+  if (aiBusy) { server.send(200, "text/plain", "لحظة، بعدني أفكر..."); return; }
+  requestAI(0, m);
+  server.send(200, "text/plain", "ok");
+}
+
+void handleCfg() {
+  wifiSsid = server.arg("ssid"); wifiSsid.trim();
+  if (server.arg("pass").length()) wifiPass = server.arg("pass");
+  if (server.arg("key").length()) { geminiKey = server.arg("key"); geminiKey.trim(); }
+  if (server.arg("model").length()) { geminiModel = server.arg("model"); geminiModel.trim(); }
+  if (server.arg("lat").length()) wxLat = server.arg("lat").toFloat();
+  if (server.arg("lon").length()) wxLon = server.arg("lon").toFloat();
+  prefs.putString("ssid", wifiSsid);
+  prefs.putString("wpass", wifiPass);
+  prefs.putString("gkey", geminiKey);
+  prefs.putString("gmod", geminiModel);
+  prefs.putFloat("lat", wxLat);
+  prefs.putFloat("lon", wxLon);
+  wxOK = false; lastWeather = 0;
+  WiFi.disconnect();
+  delay(100);
+  wifiConnect();
+  String msg = wifiSsid.length() ? String("انحفظ ✅ جاري الاتصال بـ ") + wifiSsid + " ..." : String("انحفظ ✅ (بدون واي فاي)");
+  server.send(200, "text/plain", msg);
+}
+
+
+
 void handleStatus() {
-  char js[420];
-  snprintf(js, sizeof(js),
-    "{\"mood\":\"%s\",\"bat\":%d,\"chg\":%d,\"ble\":%d,\"snd\":%d,\"bri\":%d,\"vol\":%d,"
-    "\"so\":%d,\"mr\":%d,\"mo\":%d,\"as\":%d,\"hap\":%.0f,\"ene\":%.0f,\"ful\":%.0f,"
-    "\"vm\":%d,\"am\":%d,\"dn\":%d,\"rs\":%d,\"sc\":%d,\"age\":%lu}",
-    moodName[mood], batLevel(), charging() ? 1 : 0, bleConnected ? 1 : 0, soundLevel, brightness, volume,
-    soundOn, micReact, motionReact, autoSleep, happy, energy, full,
-    (int)voiceMode, autoMimic, danceOn, (int)recState, (int)screen, ageMin);
+  String ip = wifiOK ? WiFi.localIP().toString() : "";
+  String js = "{";
+  js += "\"mood\":\"" + String(moodName[mood]) + "\",";
+  js += "\"bat\":" + String(batLevel()) + ",\"chg\":" + String(charging() ? 1 : 0) + ",";
+  js += "\"ble\":" + String(bleConnected ? 1 : 0) + ",\"snd\":" + String(soundLevel) + ",";
+  js += "\"bri\":" + String(brightness) + ",\"vol\":" + String(volume) + ",";
+  js += "\"so\":" + String(soundOn) + ",\"mr\":" + String(micReact) + ",\"mo\":" + String(motionReact) + ",\"as\":" + String(autoSleep) + ",\"ev\":" + String(eventsOn) + ",";
+  js += "\"hap\":" + String((int)happy) + ",\"ene\":" + String((int)energy) + ",\"ful\":" + String((int)full) + ",";
+  js += "\"vm\":" + String((int)voiceMode) + ",\"am\":" + String(autoMimic) + ",\"dn\":" + String(danceOn) + ",";
+  js += "\"rs\":" + String((int)recState) + ",\"sc\":" + String((int)screen) + ",\"age\":" + String(ageMin) + ",";
+  js += "\"on\":" + String(wifiOK) + ",\"ip\":\"" + ip + "\",\"t\":\"" + (timeOK ? timeStr() : String("")) + "\",";
+  js += "\"wx\":" + String(wxOK) + ",\"wt\":" + String((int)wxTemp) + ",";
+  js += "\"ai\":" + String(aiReady()) + ",\"aib\":" + String(aiBusy) + ",";
+  js += "\"ss\":\"" + jsonEsc(wifiSsid) + "\",\"md\":\"" + jsonEsc(geminiModel) + "\",";
+  js += "\"la\":\"" + String(wxLat, 3) + "\",\"lo\":\"" + String(wxLon, 3) + "\",";
+  js += "\"rp\":\"" + jsonEsc(lastReply) + "\"}";
   server.send(200, "application/json", js);
 }
 
@@ -934,6 +1673,7 @@ void handleSet() {
   if (server.hasArg("mic")) micReact = server.arg("mic").toInt();
   if (server.hasArg("mot")) motionReact = server.arg("mot").toInt();
   if (server.hasArg("slp")) autoSleep = server.arg("slp").toInt();
+  if (server.hasArg("evt")) eventsOn = server.arg("evt").toInt();
   saveState();
   server.send(200, "text/plain", "ok");
 }
@@ -946,6 +1686,13 @@ void setup() {
   M5.begin(cfg);
   prefs.begin("hooty", false);
   loadState();
+  wifiSsid    = prefs.getString("ssid", "");
+  wifiPass    = prefs.getString("wpass", "");
+  geminiKey   = prefs.getString("gkey", "");
+  geminiModel = prefs.getString("gmod", "gemini-2.5-flash");
+  wxLat = prefs.getFloat("lat", 33.31f);
+  wxLon = prefs.getFloat("lon", 44.36f);
+  reactBest = prefs.getInt("best", 9999);
 
   M5.Display.setRotation(1);
   M5.Display.setBrightness(brightness);
@@ -968,9 +1715,12 @@ void setup() {
   canvas.drawString("HOOTY", W / 2 - canvas.textWidth("HOOTY") / 2, H / 2 - 12);
   canvas.pushSprite(0, 0);
 
-  WiFi.mode(WIFI_AP);
+  WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(AP_SSID, AP_PASS);
+  wifiConnect();
   server.on("/", handleRoot);
+  server.on("/chat", handleChat);
+  server.on("/cfg", HTTP_POST, handleCfg);
   server.on("/c", handleCmd);
   server.on("/s", handleStatus);
   server.on("/set", handleSet);
@@ -978,6 +1728,7 @@ void setup() {
 
   bleSetup();
   allocRec();
+  xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 1, nullptr, 0);
 
   M5.Speaker.end(); M5.Mic.end();
   spkOn = false; micOn = false;
@@ -997,21 +1748,36 @@ void loop() {
   server.handleClient();
   unsigned long now = millis();
 
-  // ---- زر A ----
-  if (M5.BtnA.wasHold() && screen == SC_EYES) { startRec(true); showToast("TALK..."); }
-  if (M5.BtnA.wasReleased() && recState == R_REC && recManual) recState = R_FINISH;
-  if (M5.BtnA.wasSingleClicked()) {
-    if (screen == SC_DICE) rollDice();
-    else if (screen != SC_EYES) screen = SC_EYES;
-    else if (isSleeping()) wakeUp();
-    else doCmd("pet");
+  // ---- الأزرار (حسب الشاشة) ----
+  if (screen == SC_FIGHT) {
+    if (M5.BtnA.wasPressed()) fightPunch(random(5, 11));
+    if (M5.BtnB.wasPressed() && now > blockCool) { blockUntil = now + 380; blockCool = now + 650; }
+  } else if (screen == SC_REACT) {
+    if (M5.BtnA.wasPressed() || M5.BtnB.wasPressed()) reactPress();
+  } else {
+    // زر A
+    if (M5.BtnA.wasHold() && screen == SC_EYES) { invite = INV_NONE; bubbleUntil = 0; startRec(true); showToast("TALK..."); }
+    if (M5.BtnA.wasReleased() && recState == R_REC && recManual) recState = R_FINISH;
+    if (M5.BtnA.wasSingleClicked()) {
+      if (acceptInvite()) {}
+      else if (screen == SC_DICE) rollDice();
+      else if (screen != SC_EYES) { screen = SC_EYES; eventScreenUntil = 0; }
+      else if (isSleeping()) wakeUp();
+      else doCmd("pet");
+    }
+    if (M5.BtnA.wasDoubleClicked()) doCmd("feed");
+    // زر B
+    if (M5.BtnB.wasSingleClicked()) {
+      static const Screen cyc[] = {SC_EYES, SC_STATS, SC_DICE, SC_CLOCK, SC_INFO};
+      int ci = 0;
+      for (int i = 0; i < 5; i++) if (cyc[i] == screen) ci = i;
+      screen = cyc[(ci + 1) % 5];
+      eventScreenUntil = 0;
+      playSnd(SND_CLICK); lastInteract = now;
+    }
+    if (M5.BtnB.wasDoubleClicked()) doCmd("vnext");
+    if (M5.BtnB.wasHold()) { if (isSleeping()) wakeUp(); else goSleep(); }
   }
-  if (M5.BtnA.wasDoubleClicked()) doCmd("feed");
-
-  // ---- زر B ----
-  if (M5.BtnB.wasSingleClicked()) { screen = (Screen)((screen + 1) % 4); playSnd(SND_CLICK); lastInteract = now; }
-  if (M5.BtnB.wasDoubleClicked()) doCmd("vnext");
-  if (M5.BtnB.wasHold()) { if (isSleeping()) wakeUp(); else goSleep(); }
 
   // ---- البلوتوث ----
   if (blePending) { blePending = false; doCmd(String(bleCmd)); }
@@ -1029,6 +1795,12 @@ void loop() {
   micTick();
   imuTick();
   statsTick();
+  wifiTick();
+  if (aiDone) applyAI();
+  if (screen == SC_FIGHT) fightTick();
+  if (screen == SC_REACT) reactTick();
+  inviteTick();
+  eventTick();
 
   // ---- المزاج المؤقت ----
   if (moodUntil && now > moodUntil && recState == R_IDLE) {
@@ -1039,7 +1811,9 @@ void loop() {
   if (danceOn && !moodUntil && recState == R_IDLE) mood = M_DANCE;
 
   // ---- النوم التلقائي ----
-  if (autoSleep && !moodUntil && !danceOn && recState == R_IDLE) {
+  bool busyGame = (screen == SC_FIGHT || screen == SC_REACT || invite != INV_NONE || aiBusy);
+  if (busyGame) lastInteract = now;
+  if (autoSleep && !moodUntil && !danceOn && recState == R_IDLE && !busyGame) {
     unsigned long idle = now - lastInteract;
     unsigned long sleepAfter = energy < 15 ? SLEEP_AFTER / 2 : SLEEP_AFTER;
     if (idle > sleepAfter && baseMood != M_SLEEP) goSleep();
@@ -1082,6 +1856,10 @@ void loop() {
       case SC_STATS: drawStats(); break;
       case SC_DICE:  drawDice(); break;
       case SC_INFO:  drawInfoScreen(); break;
+      case SC_CLOCK: drawClock(); break;
+      case SC_WEATHER: drawWeather(); break;
+      case SC_FIGHT: drawFight(); break;
+      case SC_REACT: drawReact(); break;
     }
   }
 }
