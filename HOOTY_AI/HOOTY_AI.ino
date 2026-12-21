@@ -1,4 +1,4 @@
-// HOOTY AI v2.0 - M5StickS3 (brain and voice of both robots)
+// HOOTY AI v2.1 - M5StickS3 (brain and voice of both robots)
 // A hold = talk | A tap = duo on/off | A while running = stop
 // B click = volume | B hold 2s = setup
 #include <M5Unified.h>
@@ -225,6 +225,7 @@ bool askGemini(String& reply) {
   s["properties"]["heard"]["type"] = "STRING";
   s["properties"]["reply"]["type"] = "STRING";
   s["properties"]["emotion"]["type"] = "STRING";
+  s["properties"]["emotion"]["format"] = "enum";
   const char* em[] = {"neutral", "happy", "sad", "angry", "surprised", "love", "sleepy"};
   for (int i = 0; i < 7; i++) s["properties"]["emotion"]["enum"][i] = em[i];
   s["required"][0] = "heard"; s["required"][1] = "reply"; s["required"][2] = "emotion";
@@ -543,6 +544,7 @@ void loop() {
   if (M5.BtnA.wasPressed()) { talk(); lastUse = millis(); }
 
   float x, y, z;
+  M5.Imu.update();
   if (M5.Imu.getAccel(&x, &y, &z) && x * x + y * y + z * z > 5.0f) {
     mood = mateMood = SURPRISED; moodUntil = millis() + 2000; lastUse = millis();
   }
