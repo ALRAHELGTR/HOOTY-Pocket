@@ -1,5 +1,5 @@
 // =====================================================
-//  HOOTY Pocket v1.0  -  M5StickS3
+//  HOOTY Pocket v1.2  -  M5StickS3
 //  عيون حية + صوت + مايك + حساس حركة/اتزان + واي فاي + بلوتوث
 //  المكتبة: M5Unified فقط (الباقي مدمج بالـ ESP32 core)
 //  مهم: Partition Scheme = Huge APP
@@ -12,6 +12,10 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+
+// ---------------- الأنواع (لازم تكون فوك) ----------------
+struct Note { uint16_t f; uint16_t ms; };
+enum Mood { M_NORMAL, M_HAPPY, M_SAD, M_ANGRY, M_SLEEPY, M_SLEEP, M_SURPRISED, M_DIZZY, M_LOVE };
 
 // ---------------- الإعدادات ----------------
 const char* AP_SSID = "HOOTY-Pocket";
@@ -56,9 +60,8 @@ char bleCmd[32];
 unsigned long lastNotify = 0;
 
 // ---------------- المزاج ----------------
-enum Mood { NORMAL, HAPPY, SAD, ANGRY, SLEEPY, SLEEP, SURPRISED, DIZZY, LOVE };
 const char* moodName[] = {"normal","happy","sad","angry","sleepy","sleep","surprised","dizzy","love"};
-Mood mood = NORMAL, baseMood = NORMAL;
+Mood mood = M_NORMAL, baseMood = M_NORMAL;
 unsigned long moodUntil = 0;
 unsigned long lastInteract = 0;
 
@@ -76,7 +79,6 @@ void setMood(Mood m, unsigned long dur) {
 }
 
 // ---------------- الصوت ----------------
-struct Note { uint16_t f; uint16_t ms; };
 const Note SND_HELLO[]  = {{880,80},{1175,80},{1568,140},{0,0}};
 const Note SND_HAPPY[]  = {{1200,70},{1600,70},{2000,110},{0,0}};
 const Note SND_GIGGLE[] = {{1800,50},{0,30},{2100,50},{0,30},{2400,50},{0,30},{2100,70},{0,0}};
@@ -92,14 +94,16 @@ const Note* sndPtr = nullptr;
 int sndIdx = 0;
 unsigned long sndNext = 0, micResumeAt = 0, micIgnoreUntil = 0;
 
+bool micOn = false, spkOn = false;
+
 void audioToSpeaker() {
-  if (M5.Mic.isEnabled()) M5.Mic.end();
-  if (!M5.Speaker.isEnabled()) M5.Speaker.begin();
+  if (micOn) { M5.Mic.end(); micOn = false; }
+  if (!spkOn) { M5.Speaker.begin(); spkOn = true; }
   M5.Speaker.setVolume(volume);
 }
 void audioToMic() {
-  if (M5.Speaker.isEnabled()) M5.Speaker.end();
-  if (!M5.Mic.isEnabled()) M5.Mic.begin();
+  if (spkOn) { M5.Speaker.end(); spkOn = false; }
+  if (!micOn) { M5.Mic.begin(); micOn = true; }
   micIgnoreUntil = millis() + 400;
 }
 void playSnd(const Note* s) {
@@ -121,20 +125,20 @@ void soundTick() {
 }
 
 // ---------------- الصحيان والتفاعل ----------------
-bool isSleeping() { return baseMood == SLEEP || baseMood == SLEEPY; }
+bool isSleeping() { return baseMood == M_SLEEP || baseMood == M_SLEEPY; }
 
 void wakeUp() {
   lastInteract = millis();
   if (isSleeping()) {
-    baseMood = NORMAL;
-    setMood(SURPRISED, 900);
+    baseMood = M_NORMAL;
+    setMood(M_SURPRISED, 900);
     M5.Display.setBrightness(brightness);
     playSnd(SND_WAKE);
   }
 }
 
 void goSleep() {
-  baseMood = SLEEP; mood = SLEEP; moodUntil = 0;
+  baseMood = M_SLEEP; mood = M_SLEEP; moodUntil = 0;
   M5.Display.setBrightness(25);
   playSnd(SND_SNORE);
 }
@@ -147,12 +151,12 @@ float noiseFloor = 400;
 void onLoud() {
   if (isSleeping()) { wakeUp(); return; }
   lastInteract = millis();
-  setMood(SURPRISED, 1500);
+  setMood(M_SURPRISED, 1500);
   playSnd(SND_SCARED);
 }
 
 void micTick() {
-  if (!M5.Mic.isEnabled()) return;
+  if (!micOn) return;
   if (!M5.Mic.record(micBuf, 256, 16000)) return;
   long sum = 0;
   for (int i = 0; i < 256; i++) sum += micBuf[i];
@@ -188,8 +192,8 @@ void imuTick() {
     if (shakeHits >= 3 && motionReact) {
       shakeHits = 0;
       lastInteract = millis();
-      if (isSleeping()) { baseMood = NORMAL; M5.Display.setBrightness(brightness); }
-      setMood(DIZZY, 3000);
+      if (isSleeping()) { baseMood = M_NORMAL; M5.Display.setBrightness(brightness); }
+      setMood(M_DIZZY, 3000);
       playSnd(SND_DIZZY);
     }
   } else if (dev > 0.35f && motionReact) {
@@ -208,7 +212,7 @@ void imuTick() {
 
 // ---------------- البطارية ----------------
 int batLevel() { return M5.Power.getBatteryLevel(); }
-bool charging() { return M5.Power.isCharging() == m5::Power_Class::is_charging; }
+bool charging() { return (int)M5.Power.isCharging() == 1; }
 
 // ---------------- الرسم ----------------
 void drawHeart(int cx, int cy, int r, uint16_t c) {
@@ -240,39 +244,39 @@ void drawBattery() {
 void drawEyes() {
   canvas.fillScreen(C_BG);
   int w = 52, h = 60, r = 16;
-  if (mood == SURPRISED) { w = 60; h = 60; r = 30; }
-  if (mood == SLEEPY)    { h = 10; r = 5; }
-  if (mood == SLEEP)     { h = 6;  r = 3; }
+  if (mood == M_SURPRISED) { w = 60; h = 60; r = 30; }
+  if (mood == M_SLEEPY)    { h = 10; r = 5; }
+  if (mood == M_SLEEP)     { h = 6;  r = 3; }
   int eh = max(4, (int)(h * openness));
-  if (mood == SLEEPY || mood == SLEEP) eh = h;
+  if (mood == M_SLEEPY || mood == M_SLEEP) eh = h;
   int cy = H / 2 + (int)lookY;
 
   for (int i = 0; i < 2; i++) {
     int cx = (i == 0 ? 70 : 170) + (int)lookX;
-    if (mood == LOVE) {
+    if (mood == M_LOVE) {
       int pulse = (millis() / 150) % 2;
       drawHeart(cx, cy, 15 + pulse * 2, C_RED);
       continue;
     }
-    if (mood == DIZZY) { drawSpiral(cx, cy, i == 0 ? 1 : -1); continue; }
+    if (mood == M_DIZZY) { drawSpiral(cx, cy, i == 0 ? 1 : -1); continue; }
 
     int x = cx - w / 2, y = cy - eh / 2;
     canvas.fillRoundRect(x, y, w, eh, min(r, eh / 2), C_EYE);
     if (eh > 16) {
-      if (mood == HAPPY) {
+      if (mood == M_HAPPY) {
         canvas.fillRoundRect(x - 4, y + eh / 2 + 4, w + 8, eh, r, C_BG);
         canvas.fillEllipse(cx + (i == 0 ? -8 : 8), cy + 34, 14, 6, C_PINK);
-      } else if (mood == ANGRY) {
+      } else if (mood == M_ANGRY) {
         if (i == 0) canvas.fillTriangle(x - 1, y - 1, x + w + 1, y - 1, x + w + 1, y + eh / 2, C_BG);
         else        canvas.fillTriangle(x - 1, y - 1, x + w + 1, y - 1, x - 1,     y + eh / 2, C_BG);
-      } else if (mood == SAD) {
+      } else if (mood == M_SAD) {
         if (i == 0) canvas.fillTriangle(x - 1, y - 1, x + w + 1, y - 1, x - 1,     y + eh / 2, C_BG);
         else        canvas.fillTriangle(x - 1, y - 1, x + w + 1, y - 1, x + w + 1, y + eh / 2, C_BG);
       }
     }
   }
 
-  if (mood == SLEEP) {
+  if (mood == M_SLEEP) {
     int t = (millis() / 60) % 60;
     canvas.setTextColor(C_DIM);
     canvas.setTextSize(2); canvas.drawString("z", 196, 40 - t / 3);
@@ -359,18 +363,18 @@ void doCmd(String a) {
   if (a == "wake")  { wakeUp(); return; }
   if (a == "info")  { showInfo = !showInfo; return; }
 
-  if (isSleeping()) { baseMood = NORMAL; M5.Display.setBrightness(brightness); }
+  if (isSleeping()) { baseMood = M_NORMAL; M5.Display.setBrightness(brightness); }
   lastInteract = millis();
 
-  if      (a == "normal")    setMood(NORMAL, 0);
-  else if (a == "happy")     { setMood(HAPPY, 0);  playSnd(SND_HAPPY); }
-  else if (a == "sad")       { setMood(SAD, 0);    playSnd(SND_SAD); }
-  else if (a == "angry")     { setMood(ANGRY, 0);  playSnd(SND_BEEP); }
-  else if (a == "sleepy")    setMood(SLEEPY, 0);
-  else if (a == "surprised") { setMood(SURPRISED, 2000); playSnd(SND_SCARED); }
-  else if (a == "dizzy")     { setMood(DIZZY, 3000); playSnd(SND_DIZZY); }
-  else if (a == "love")      { setMood(LOVE, 4000); playSnd(SND_LOVE); }
-  else if (a == "pet")       { setMood(HAPPY, 2500); playSnd(SND_GIGGLE); }
+  if      (a == "normal")    setMood(M_NORMAL, 0);
+  else if (a == "happy")     { setMood(M_HAPPY, 0);  playSnd(SND_HAPPY); }
+  else if (a == "sad")       { setMood(M_SAD, 0);    playSnd(SND_SAD); }
+  else if (a == "angry")     { setMood(M_ANGRY, 0);  playSnd(SND_BEEP); }
+  else if (a == "sleepy")    setMood(M_SLEEPY, 0);
+  else if (a == "surprised") { setMood(M_SURPRISED, 2000); playSnd(SND_SCARED); }
+  else if (a == "dizzy")     { setMood(M_DIZZY, 3000); playSnd(SND_DIZZY); }
+  else if (a == "love")      { setMood(M_LOVE, 4000); playSnd(SND_LOVE); }
+  else if (a == "pet")       { setMood(M_HAPPY, 2500); playSnd(SND_GIGGLE); }
   else if (a == "beep")      playSnd(SND_BEEP);
   else if (a == "giggle")    playSnd(SND_GIGGLE);
   else if (a == "left")      { rndLX = -22; nextIdleLook = millis() + 3000; }
@@ -471,9 +475,7 @@ void setup() {
   canvas.fillScreen(C_BG);
   canvas.setTextColor(C_EYE);
   canvas.setTextSize(3);
-  canvas.setTextDatum(middle_center);
-  canvas.drawString("HOOTY", W / 2, H / 2);
-  canvas.setTextDatum(top_left);
+  canvas.drawString("HOOTY", W / 2 - canvas.textWidth("HOOTY") / 2, H / 2 - 12);
   canvas.pushSprite(0, 0);
 
   WiFi.mode(WIFI_AP);
@@ -486,10 +488,13 @@ void setup() {
 
   bleSetup();
 
+  M5.Speaker.end(); M5.Mic.end();
+  spkOn = false; micOn = false;
+
   randomSeed(esp_random());
   lastInteract = millis();
   delay(600);
-  setMood(HAPPY, 1800);
+  setMood(M_HAPPY, 1800);
   playSnd(SND_HELLO);
 }
 
@@ -535,8 +540,8 @@ void loop() {
   // النوم التلقائي
   if (autoSleep && !moodUntil) {
     unsigned long idle = now - lastInteract;
-    if (idle > SLEEP_AFTER && baseMood != SLEEP) goSleep();
-    else if (idle > SLEEPY_AFTER && baseMood == NORMAL) { baseMood = SLEEPY; mood = SLEEPY; }
+    if (idle > SLEEP_AFTER && baseMood != M_SLEEP) goSleep();
+    else if (idle > SLEEPY_AFTER && baseMood == M_NORMAL) { baseMood = M_SLEEPY; mood = M_SLEEPY; }
   }
 
   // نظرات عشوائية
