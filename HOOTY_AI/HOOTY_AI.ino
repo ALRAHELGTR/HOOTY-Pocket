@@ -1,4 +1,4 @@
-// HOOTY AI v2.2 - M5StickS3 (brain and voice of both robots)
+// HOOTY AI v2.3 - M5StickS3 (brain and voice of both robots)
 // A hold = talk | A tap = duo on/off | A while running = stop
 // B click = volume | B hold 2s = setup
 #include <M5Unified.h>
@@ -184,13 +184,32 @@ bool postOnce(const String& model, const String& head, const uint8_t* audio, siz
   return true;
 }
 
-// Google busy (503) or a dropped connection: wait and try again, up to 4 times
-bool post(const String& model, const String& head, const uint8_t* audio, size_t audioN, const String& tail) {
-  for (int a = 0; a < 4; a++) {
-    if (postOnce(model, head, audio, audioN, tail)) return true;
-    bool retry = lastCode < 0 || lastCode == 500 || lastCode == 502 || lastCode == 503 || lastCode == 504;
-    if (!retry || a == 3) break;
-    vTaskDelay((1500 + a * 2500) / portTICK_PERIOD_MS);
+// Backup models, tried in order when the chosen one is busy (503), out of quota (429) or missing (404)
+const char* CHAT_BACKUP[] = {"gemini-3.6-flash", "gemini-3.5-flash-lite"};
+const char* TTS_BACKUP[]  = {"gemini-3.8-flash-tts"};
+
+// Sends to the chosen model; on trouble waits, retries once, then moves to the next backup model
+bool post(bool tts, const String& head, const uint8_t* audio, size_t audioN, const String& tail) {
+  String list[3];
+  int n = 0;
+  list[n++] = tts ? ttsModel : chatModel;
+  int nb = tts ? 1 : 2;
+  for (int i = 0; i < nb; i++) {
+    String m = tts ? TTS_BACKUP[i] : CHAT_BACKUP[i];
+    bool dup = false;
+    for (int j = 0; j < n; j++) if (list[j] == m) dup = true;
+    if (!dup) list[n++] = m;
+  }
+  for (int m = 0; m < n; m++) {
+    for (int a = 0; a < 2; a++) {
+      if (postOnce(list[m], head, audio, audioN, tail)) return true;
+      int c = lastCode;
+      bool busy = c < 0 || c == 500 || c == 502 || c == 503 || c == 504;
+      bool nextModel = c == 429 || c == 404;
+      if (!busy && !nextModel) return false;      // 400/401/403: retrying will not help
+      if (nextModel) break;
+      vTaskDelay(1500 / portTICK_PERIOD_MS);
+    }
   }
   return false;
 }
@@ -250,8 +269,8 @@ bool askGemini(String& reply) {
     int p = body.indexOf("@@AUDIO@@");
     uint8_t* wav = (uint8_t*)rec;
     wavHeader(wav, recN * 2);
-    if (!post(chatModel, body.substring(0, p), wav, 44 + recN * 2, body.substring(p + 9))) { jobErr = "Chat " + jobErr; return false; }
-  } else if (!post(chatModel, body, nullptr, 0, "")) { jobErr = "Chat " + jobErr; return false; }
+    if (!post(false, body.substring(0, p), wav, 44 + recN * 2, body.substring(p + 9))) { jobErr = "Chat " + jobErr; return false; }
+  } else if (!post(false, body, nullptr, 0, "")) { jobErr = "Chat " + jobErr; return false; }
 
   JsonDocument r;
   if (deserializeJson(r, (const char*)resp)) { jobErr = "Bad reply"; return false; }
@@ -282,7 +301,7 @@ bool makeVoice(const String& text) {
   d["generationConfig"]["responseModalities"][0] = "AUDIO";
   d["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] = VOICES[jobWho];
   String body; serializeJson(d, body);
-  if (!post(ttsModel, body, nullptr, 0, "")) { jobErr = "Voice " + jobErr; return false; }
+  if (!post(true, body, nullptr, 0, "")) { jobErr = "Voice " + jobErr; return false; }
   char* q = strstr(resp, "\"data\"");
   if (q) q = strchr(q + 6, '"');
   if (!q) { jobErr = "No voice in reply"; return false; }
