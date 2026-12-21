@@ -1,4 +1,4 @@
-// HOOTY AI v2.3 - M5StickS3 (brain and voice of both robots)
+// HOOTY AI v2.4 - M5StickS3 (brain and voice of both robots)
 // A hold = talk | A tap = duo on/off | A while running = stop
 // B click = volume | B hold 2s = setup
 #include <M5Unified.h>
@@ -65,7 +65,8 @@ Mood     mateMood = NEUTRAL;  // what Raad's screen shows
 bool     mateTalk = false;
 Mood     mood = NEUTRAL;
 uint32_t moodUntil = 0, lastUse = 0, nextBlink = 2000;
-uint8_t  volume = 170;
+uint8_t  volume = 255;
+uint32_t tChat = 0, tVoice = 0, timesUntil = 0;   // how long the last reply took
 
 // ---------- Base64 ----------
 const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -188,6 +189,8 @@ bool postOnce(const String& model, const String& head, const uint8_t* audio, siz
 const char* CHAT_BACKUP[] = {"gemini-3.6-flash", "gemini-3.5-flash-lite"};
 const char* TTS_BACKUP[]  = {"gemini-3.8-flash-tts"};
 
+const char* THINK = ",\"thinkingConfig\":{\"thinkingLevel\":\"low\"}";
+
 // Sends to the chosen model; on trouble waits, retries once, then moves to the next backup model
 bool post(bool tts, const String& head, const uint8_t* audio, size_t audioN, const String& tail) {
   String list[3];
@@ -204,11 +207,17 @@ bool post(bool tts, const String& head, const uint8_t* audio, size_t audioN, con
     for (int a = 0; a < 2; a++) {
       if (postOnce(list[m], head, audio, audioN, tail)) return true;
       int c = lastCode;
+      if (c == 400 && (head.indexOf(THINK) >= 0 || tail.indexOf(THINK) >= 0)) {
+        String h = head, t = tail;                 // this model does not take the thinking level
+        h.replace(THINK, ""); t.replace(THINK, "");
+        if (postOnce(list[m], h, audio, audioN, t)) return true;
+        c = lastCode;
+      }
       bool busy = c < 0 || c == 500 || c == 502 || c == 503 || c == 504;
       bool nextModel = c == 429 || c == 404;
       if (!busy && !nextModel) return false;      // 400/401/403: retrying will not help
       if (nextModel) break;
-      vTaskDelay(1500 / portTICK_PERIOD_MS);
+      vTaskDelay(1000 / portTICK_PERIOD_MS);
     }
   }
   return false;
@@ -263,6 +272,7 @@ bool askGemini(String& reply) {
   const char* em[] = {"neutral", "happy", "sad", "angry", "surprised", "love", "sleepy"};
   for (int i = 0; i < 7; i++) s["properties"]["emotion"]["enum"][i] = em[i];
   s["required"][0] = "heard"; s["required"][1] = "reply"; s["required"][2] = "emotion";
+  d["generation_config"]["thinkingConfig"]["thinkingLevel"] = "low";   // quick replies
 
   String body; serializeJson(d, body);
   if (jobAudio) {
@@ -293,6 +303,27 @@ bool askGemini(String& reply) {
   return true;
 }
 
+// Makes the voice as loud as it can go without clipping (up to 4x)
+void louder(uint8_t* wav, size_t len) {
+  size_t p = 12;
+  while (p + 8 < len && memcmp(wav + p, "data", 4) != 0) {
+    uint32_t sz = wav[p + 4] | wav[p + 5] << 8 | wav[p + 6] << 16 | (uint32_t)wav[p + 7] << 24;
+    p += 8 + sz;
+  }
+  if (p + 8 >= len) return;
+  int16_t* smp = (int16_t*)(wav + p + 8);
+  size_t n = (len - p - 8) / 2;
+  int peak = 1;
+  for (size_t i = 0; i < n; i++) { int v = abs((int)smp[i]); if (v > peak) peak = v; }
+  float g = 31000.0f / peak;
+  if (g > 4.0f) g = 4.0f;
+  if (g <= 1.05f) return;
+  for (size_t i = 0; i < n; i++) {
+    int v = (int)(smp[i] * g);
+    smp[i] = v > 32767 ? 32767 : (v < -32767 ? -32767 : v);
+  }
+}
+
 bool makeVoice(const String& text) {
   JsonDocument d;
   d["contents"][0]["role"] = "user";
@@ -307,13 +338,21 @@ bool makeVoice(const String& text) {
   if (!q) { jobErr = "No voice in reply"; return false; }
   wavLen = b64dec(q + 1, (uint8_t*)resp);
   if (wavLen < 100 || memcmp(resp, "RIFF", 4) != 0) { jobErr = "Unknown voice format"; return false; }
+  louder((uint8_t*)resp, wavLen);
   return true;
 }
 
 void aiTask(void*) {
   {
     String reply;
-    jobOk = askGemini(reply) && makeVoice(reply);
+    uint32_t t0 = millis();
+    jobOk = askGemini(reply);
+    tChat = millis() - t0;
+    if (jobOk) {
+      t0 = millis();
+      jobOk = makeVoice(reply);
+      tVoice = millis() - t0;
+    }
   }
   jobDone = true;
   vTaskDelete(nullptr);
@@ -389,6 +428,10 @@ void drawFace(Mood m, bool talking) {
       canvas.fillCircle(104 + i * 16, 118, ((t / 250) % 3 == (uint32_t)i) ? 5 : 2, c);
   if (duo) { canvas.setTextSize(1); canvas.setTextColor(0xFD20); canvas.setCursor(4, 4); canvas.print("DUO"); }
   canvas.fillCircle(234, 6, 3, WiFi.status() == WL_CONNECTED ? TFT_GREEN : TFT_RED);
+  if (millis() < timesUntil && tChat) {        // last reply: thinking time + voice time
+    canvas.setTextSize(1); canvas.setTextColor(TFT_DARKGREY); canvas.setCursor(4, 126);
+    canvas.printf("chat %.1fs  voice %.1fs", tChat / 1000.0f, tVoice / 1000.0f);
+  }
   canvas.pushSprite(0, 0);
 }
 
@@ -489,12 +532,34 @@ void listen() {
   M5.Speaker.setVolume(volume);
 }
 
+// Cuts the quiet start and end of the recording: less to upload, faster reply
+void trimSilence() {
+  int16_t* a = rec + 22;
+  const size_t F = 320;                        // 20 ms frames
+  size_t frames = recN / F, first = frames, last = 0;
+  long sum = 0;
+  for (size_t i = 0; i < recN; i++) sum += a[i];
+  int mean = sum / (long)recN;
+  for (size_t f = 0; f < frames; f++) {
+    long e = 0;
+    for (size_t i = 0; i < F; i++) e += abs(a[f * F + i] - mean);
+    if (e / (long)F > 500) { if (first == frames) first = f; last = f; }
+  }
+  if (first == frames) return;                 // all quiet: keep it, Gemini will say it heard nothing
+  size_t from = first > 10 ? (first - 10) * F : 0;          // keep 200 ms before
+  size_t to = (last + 12) * F; if (to > recN) to = recN;    // and 240 ms after
+  if (to - from < RATE / 2) return;
+  memmove(a, a + from, (to - from) * 2);
+  recN = to - from;
+}
+
 void talk() {
   if (WiFi.status() != WL_CONNECTED) {
     showError("WiFi is not connected.\n\nHold B for 2 seconds to open setup.");
     return;
   }
   listen();
+  if (recN >= RATE / 2) trimSilence();
   if (recN < RATE / 2) {                       // short tap: duo on/off
     duo = !duo;
     delay(300);
@@ -534,6 +599,7 @@ void talk() {
   mateTalk = false;
   mateMood = duo ? HAPPY : NEUTRAL;
   moodUntil = millis() + 5000;
+  timesUntil = millis() + 6000;
 }
 
 void setup() {
@@ -555,6 +621,7 @@ void setup() {
   apiKey = prefs.getString("key", "");
   chatModel = prefs.getString("chat", DEF_CHAT);
   ttsModel = prefs.getString("tts", DEF_TTS);
+  volume = prefs.getUChar("vol", 255);
   M5.Speaker.setVolume(volume);
   if (!ssid.length() || !apiKey.length()) { startSetup(); return; }
   WiFi.mode(WIFI_STA);
@@ -570,8 +637,9 @@ void loop() {
 
   if (M5.BtnB.pressedFor(2000)) { startSetup(); return; }
   if (M5.BtnB.wasClicked()) {
-    volume = volume >= 250 ? 90 : volume + 80;   // 90, 170, 250
+    volume = volume >= 255 ? 150 : (volume >= 200 ? 255 : 200);   // 150, 200, 255
     M5.Speaker.setVolume(volume);
+    prefs.putUChar("vol", volume);
     M5.Speaker.tone(1200, 80);
     lastUse = millis();
   }
