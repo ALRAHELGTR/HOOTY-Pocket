@@ -1,4 +1,4 @@
-// HOOTY AI v2.4 - M5StickS3 (brain and voice of both robots)
+// HOOTY AI v2.5 - M5StickS3 (brain and voice of both robots)
 // A hold = talk | A tap = duo on/off | A while running = stop
 // B click = volume | B hold 2s = setup
 #include <M5Unified.h>
@@ -67,6 +67,7 @@ Mood     mood = NEUTRAL;
 uint32_t moodUntil = 0, lastUse = 0, nextBlink = 2000;
 uint8_t  volume = 255;
 uint32_t tChat = 0, tVoice = 0, timesUntil = 0;   // how long the last reply took
+uint32_t beepUntil = 0;      // voice quota used up: talk in robot beeps until then
 
 // ---------- Base64 ----------
 const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -324,7 +325,42 @@ void louder(uint8_t* wav, size_t len) {
   }
 }
 
+// Robot-beep voice (no internet): used when the voice quota is used up
+bool beepVoice(const String& text) {
+  uint8_t* w = (uint8_t*)resp;
+  int16_t* s = (int16_t*)(w + 44);
+  const size_t maxN = RATE * 4;
+  size_t n = 0;
+  int base = jobWho ? 260 : 650, span = jobWho ? 260 : 600;   // Raad low, Hooty high
+  uint32_t h = 2166136261u;
+  int letter = 0;
+  for (size_t i = 0; i < text.length() && n < maxN; i++) {
+    uint8_t ch = text[i];
+    if ((ch & 0xC0) == 0x80) continue;                         // middle of an Arabic letter
+    h = (h ^ ch) * 16777619u;
+    if (ch == ' ' || ch == ',' || ch == '.') {                 // short pause between words
+      for (size_t k = 0; k < RATE * 7 / 100 && n < maxN; k++) s[n++] = 0;
+      continue;
+    }
+    if (letter++ % 2) continue;                                // one beep per two letters
+    float f = base + h % span, f2 = f * (0.8f + (h >> 8) % 5 * 0.1f);
+    size_t len = RATE * (45 + (h >> 4) % 50) / 1000;
+    float ph = 0;
+    for (size_t k = 0; k < len && n < maxN; k++) {
+      float env = k < 160 ? k / 160.0f : (len - k < 320 ? (len - k) / 320.0f : 1.0f);
+      ph += 6.2832f * (f + (f2 - f) * k / len) / RATE;
+      s[n++] = (int16_t)(sinf(ph) * 14000 * env);
+    }
+    for (size_t k = 0; k < RATE * 2 / 100 && n < maxN; k++) s[n++] = 0;
+  }
+  if (n < RATE / 4) return false;
+  wavHeader(w, n * 2);
+  wavLen = 44 + n * 2;
+  return true;
+}
+
 bool makeVoice(const String& text) {
+  if (millis() < beepUntil) return beepVoice(text);
   JsonDocument d;
   d["contents"][0]["role"] = "user";
   d["contents"][0]["parts"][0]["text"] = text;
@@ -332,7 +368,14 @@ bool makeVoice(const String& text) {
   d["generationConfig"]["responseModalities"][0] = "AUDIO";
   d["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] = VOICES[jobWho];
   String body; serializeJson(d, body);
-  if (!post(true, body, nullptr, 0, "")) { jobErr = "Voice " + jobErr; return false; }
+  if (!post(true, body, nullptr, 0, "")) {
+    if (lastCode == 429) {                     // quota used up: beep for 5 minutes, then try again
+      beepUntil = millis() + 300000;
+      if (beepVoice(text)) return true;
+    }
+    jobErr = "Voice " + jobErr;
+    return false;
+  }
   char* q = strstr(resp, "\"data\"");
   if (q) q = strchr(q + 6, '"');
   if (!q) { jobErr = "No voice in reply"; return false; }
@@ -427,6 +470,7 @@ void drawFace(Mood m, bool talking) {
     for (int i = 0; i < 3; i++)
       canvas.fillCircle(104 + i * 16, 118, ((t / 250) % 3 == (uint32_t)i) ? 5 : 2, c);
   if (duo) { canvas.setTextSize(1); canvas.setTextColor(0xFD20); canvas.setCursor(4, 4); canvas.print("DUO"); }
+  if (millis() < beepUntil) { canvas.setTextSize(1); canvas.setTextColor(0xFD20); canvas.setCursor(196, 2); canvas.print("BEEP"); }
   canvas.fillCircle(234, 6, 3, WiFi.status() == WL_CONNECTED ? TFT_GREEN : TFT_RED);
   if (millis() < timesUntil && tChat) {        // last reply: thinking time + voice time
     canvas.setTextSize(1); canvas.setTextColor(TFT_DARKGREY); canvas.setCursor(4, 126);
