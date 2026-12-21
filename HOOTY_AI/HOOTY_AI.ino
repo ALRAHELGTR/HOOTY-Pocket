@@ -1,0 +1,552 @@
+// HOOTY AI v2.0 - M5StickS3 (brain and voice of both robots)
+// A hold = talk | A tap = duo on/off | A while running = stop
+// B click = volume | B hold 2s = setup
+#include <M5Unified.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include "esp_http_client.h"
+#include "esp_crt_bundle.h"
+#include <esp_now.h>
+
+enum Mood { NEUTRAL, HAPPY, SAD, ANGRY, SURPRISED, LOVE, SLEEPY, THINKING, LISTENING };
+struct Turn { String user; String bot; };
+struct Packet { char magic[4]; uint8_t mood; uint8_t talking; };   // same as in RAAD_CAM
+
+const char* DEF_CHAT = "gemini-3.8-flash";
+const char* DEF_TTS  = "gemini-3.8-flash-lite-tts";
+const char* API      = "https://generativelanguage.googleapis.com/v1beta/models/";
+
+const uint32_t RATE    = 16000;
+const size_t   CHUNK   = 512;
+const size_t   MAX_REC = RATE * 8;           // 8 seconds
+const size_t   RESP_CAP = 2560 * 1024;       // PSRAM, two of these
+const int      TURNS   = 4;
+const int      DUO_REPLIES = 6;              // replies in one duo talk
+
+const char* NAMES[2]  = {"هوتي", "رعد"};
+const char* VOICES[2] = {"Leda", "Algenib"};
+const char* STYLES[2] = {"cute cheerful little robot, Iraqi Arabic accent",
+                         "grumpy sarcastic old robot, Iraqi Arabic accent"};
+const char* PERSONAS[2] = {
+  "انت هوتي، روبوت مكتبي صغير مرح وفضولي، صنعه فيصل بورشة 3DCRAFT. صاحبك روبوت ثاني اسمه رعد. ",
+  "انت رعد، روبوت عصبي وساخر بس گلبه طيب، صنعه فيصل بورشة 3DCRAFT. صاحبك روبوت ثاني اسمه هوتي. "};
+const char* RULES =
+  "احچي باللهجة العراقية، بجملة او جملتين قصار، بدون رموز او ايموجي، وبدون ما تكتب اسمك گبل الكلام. "
+  "اذا ما تعرف الجواب او ما سمعت زين، گول هذا بصراحة. "
+  "بحقل heard اكتب اللي سمعته بالصوت (او اتركه فارغ)، وبحقل reply جوابك، وبحقل emotion شعورك.";
+
+M5Canvas canvas(&M5.Display);
+Preferences prefs;
+WebServer server(80);
+String ssid, pass, apiKey, chatModel, ttsModel;
+String apPass;
+bool setupMode = false;
+
+int16_t* rec = nullptr;       // 22 samples kept free for the WAV header
+size_t   recN = 0;
+char*    bufs[2] = {nullptr, nullptr};   // one plays while the other is filled
+char*    resp = nullptr;                 // buffer of the running job
+size_t   wavLen = 0;
+Turn     hist[TURNS];
+int      histN = 0;
+
+volatile bool jobDone = false;
+bool     jobOk = false;
+String   jobErr;
+Mood     jobMood = NEUTRAL;
+int      jobWho = 0;          // 0 = Hooty, 1 = Raad
+bool     jobAudio = true;     // true = recorded question, false = answer the talk so far
+bool     jobLast = false;
+String   dialog;
+bool     duo = false;
+Mood     mateMood = NEUTRAL;  // what Raad's screen shows
+bool     mateTalk = false;
+Mood     mood = NEUTRAL;
+uint32_t moodUntil = 0, lastUse = 0, nextBlink = 2000;
+uint8_t  volume = 170;
+
+// ---------- Base64 ----------
+const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+size_t b64enc(const uint8_t* in, size_t n, char* out) {
+  size_t o = 0;
+  for (size_t i = 0; i < n; i += 3) {
+    uint32_t v = (uint32_t)in[i] << 16;
+    if (i + 1 < n) v |= (uint32_t)in[i + 1] << 8;
+    if (i + 2 < n) v |= in[i + 2];
+    out[o++] = B64[(v >> 18) & 63];
+    out[o++] = B64[(v >> 12) & 63];
+    out[o++] = (i + 1 < n) ? B64[(v >> 6) & 63] : '=';
+    out[o++] = (i + 2 < n) ? B64[v & 63] : '=';
+  }
+  return o;
+}
+
+int b64val(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+// Decodes until the closing quote; out may be the start of the same buffer
+size_t b64dec(const char* in, uint8_t* out) {
+  uint32_t acc = 0; int bits = 0; size_t o = 0;
+  for (; *in && *in != '"'; in++) {
+    int v = b64val(*in);
+    if (v < 0) continue;
+    acc = (acc << 6) | (uint32_t)v; bits += 6;
+    if (bits >= 8) { bits -= 8; out[o++] = (acc >> bits) & 255; }
+  }
+  return o;
+}
+
+// ---------- WAV ----------
+void put32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = v >> (8 * i); }
+
+void wavHeader(uint8_t* h, uint32_t bytes) {
+  memcpy(h, "RIFF", 4);      put32(h + 4, bytes + 36);
+  memcpy(h + 8, "WAVEfmt ", 8); put32(h + 16, 16);
+  put32(h + 20, 0x00010001); put32(h + 24, RATE);
+  put32(h + 28, RATE * 2);   put32(h + 32, 0x00100002);
+  memcpy(h + 36, "data", 4); put32(h + 40, bytes);
+}
+
+// ---------- HTTPS ----------
+bool sendAll(esp_http_client_handle_t c, const char* d, size_t n) {
+  while (n) {
+    int w = esp_http_client_write(c, d, n > 4096 ? 4096 : n);
+    if (w <= 0) return false;
+    d += w; n -= w;
+  }
+  return true;
+}
+
+// Sends head + base64(audio) + tail; the reply goes into resp
+bool post(const String& model, const String& head, const uint8_t* audio, size_t audioN, const String& tail) {
+  String url = String(API) + model + ":generateContent";
+  esp_http_client_config_t cfg = {};
+  cfg.url = url.c_str();
+  cfg.method = HTTP_METHOD_POST;
+  cfg.timeout_ms = 45000;
+  cfg.buffer_size = 4096;
+  cfg.buffer_size_tx = 2048;
+  cfg.crt_bundle_attach = esp_crt_bundle_attach;   // verifies Google's certificate
+  esp_http_client_handle_t c = esp_http_client_init(&cfg);
+  if (!c) { jobErr = "HTTP init failed"; return false; }
+  esp_http_client_set_header(c, "Content-Type", "application/json");
+  esp_http_client_set_header(c, "x-goog-api-key", apiKey.c_str());
+
+  size_t total = head.length() + (audioN + 2) / 3 * 4 + tail.length();
+  bool ok = esp_http_client_open(c, total) == ESP_OK;
+  if (ok) ok = sendAll(c, head.c_str(), head.length());
+  static char b[4096];
+  for (size_t i = 0; ok && i < audioN; i += 3072) {
+    size_t k = audioN - i; if (k > 3072) k = 3072;
+    ok = sendAll(c, b, b64enc(audio + i, k, b));
+  }
+  if (ok) ok = sendAll(c, tail.c_str(), tail.length());
+  if (ok) ok = esp_http_client_fetch_headers(c) >= 0;
+  if (!ok) {
+    jobErr = "No connection to Gemini";
+    esp_http_client_cleanup(c);
+    return false;
+  }
+
+  size_t n = 0; int r = 0;
+  while (n < RESP_CAP - 1) {
+    size_t want = RESP_CAP - 1 - n; if (want > 4096) want = 4096;
+    r = esp_http_client_read(c, resp + n, want);
+    if (r <= 0) break;
+    n += r;
+  }
+  resp[n] = 0;
+  int code = esp_http_client_get_status_code(c);
+  bool full = esp_http_client_is_complete_data_received(c);
+  esp_http_client_cleanup(c);
+
+  if (code != 200) {
+    JsonDocument e;
+    deserializeJson(e, (const char*)resp);
+    String m = e["error"]["message"] | "";
+    jobErr = "HTTP " + String(code) + ": " + m.substring(0, 110);
+    return false;
+  }
+  if (r < 0 || !full) { jobErr = "Reply was cut off"; return false; }
+  return true;
+}
+
+// ---------- AI ----------
+Mood toMood(const String& s) {
+  if (s == "happy") return HAPPY;
+  if (s == "sad") return SAD;
+  if (s == "angry") return ANGRY;
+  if (s == "surprised") return SURPRISED;
+  if (s == "love") return LOVE;
+  if (s == "sleepy") return SLEEPY;
+  return NEUTRAL;
+}
+
+void remember(const String& u, const String& b) {
+  if (histN == TURNS) {
+    for (int i = 1; i < TURNS; i++) hist[i - 1] = hist[i];
+    histN--;
+  }
+  hist[histN].user = u; hist[histN].bot = b; histN++;
+}
+
+bool askGemini(String& reply) {
+  JsonDocument d;
+  String sys = String(PERSONAS[jobWho]) + RULES;
+  if (duo) sys += " هسه انت تسولف ويا صاحبك والمستخدم يسمعكم: علّق على آخر كلام، وانطي رأيك، ولا تكرر.";
+  if (jobLast) sys += " هذا آخر رد، اختم السالفة بلطافة.";
+  d["system_instruction"]["parts"][0]["text"] = sys;
+  int k = 0;
+  for (int i = 0; !duo && i < histN; i++) {
+    d["contents"][k]["role"] = "user";
+    d["contents"][k++]["parts"][0]["text"] = hist[i].user;
+    d["contents"][k]["role"] = "model";
+    d["contents"][k++]["parts"][0]["text"] = hist[i].bot;
+  }
+  d["contents"][k]["role"] = "user";
+  if (jobAudio) {
+    d["contents"][k]["parts"][0]["inline_data"]["mime_type"] = "audio/wav";
+    d["contents"][k]["parts"][0]["inline_data"]["data"] = "@@AUDIO@@";
+  } else {
+    d["contents"][k]["parts"][0]["text"] = dialog + "\nهسه دورك يا " + NAMES[jobWho] + ".";
+  }
+  d["generation_config"]["response_mime_type"] = "application/json";
+  JsonObject s = d["generation_config"]["response_schema"].to<JsonObject>();
+  s["type"] = "OBJECT";
+  s["properties"]["heard"]["type"] = "STRING";
+  s["properties"]["reply"]["type"] = "STRING";
+  s["properties"]["emotion"]["type"] = "STRING";
+  const char* em[] = {"neutral", "happy", "sad", "angry", "surprised", "love", "sleepy"};
+  for (int i = 0; i < 7; i++) s["properties"]["emotion"]["enum"][i] = em[i];
+  s["required"][0] = "heard"; s["required"][1] = "reply"; s["required"][2] = "emotion";
+
+  String body; serializeJson(d, body);
+  if (jobAudio) {
+    int p = body.indexOf("@@AUDIO@@");
+    uint8_t* wav = (uint8_t*)rec;
+    wavHeader(wav, recN * 2);
+    if (!post(chatModel, body.substring(0, p), wav, 44 + recN * 2, body.substring(p + 9))) return false;
+  } else if (!post(chatModel, body, nullptr, 0, "")) return false;
+
+  JsonDocument r;
+  if (deserializeJson(r, (const char*)resp)) { jobErr = "Bad reply"; return false; }
+  String txt;
+  for (JsonObject part : r["candidates"][0]["content"]["parts"].as<JsonArray>()) {
+    bool thought = part["thought"] | false;
+    if (!thought) txt += part["text"] | "";
+  }
+  JsonDocument a;
+  if (txt.length() == 0 || deserializeJson(a, txt)) { jobErr = "Empty reply, try again"; return false; }
+  reply = a["reply"] | "";
+  String heard = a["heard"] | "";
+  String emo = a["emotion"] | "neutral";
+  if (reply.length() == 0) { jobErr = "Empty reply, try again"; return false; }
+  jobMood = toMood(emo);
+  if (duo) {
+    if (jobAudio) dialog = "الموضوع من المستخدم: " + heard;
+    dialog += "\n" + String(NAMES[jobWho]) + ": " + reply;
+  } else if (heard.length()) remember(heard, reply);
+  return true;
+}
+
+bool makeVoice(const String& text) {
+  JsonDocument d;
+  d["contents"][0]["role"] = "user";
+  d["contents"][0]["parts"][0]["text"] = text;
+  d["contents"][0]["parts"][0]["speech_metadata"]["style"] = STYLES[jobWho];
+  d["generationConfig"]["responseModalities"][0] = "AUDIO";
+  d["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] = VOICES[jobWho];
+  String body; serializeJson(d, body);
+  if (!post(ttsModel, body, nullptr, 0, "")) return false;
+  char* q = strstr(resp, "\"data\"");
+  if (q) q = strchr(q + 6, '"');
+  if (!q) { jobErr = "No voice in reply"; return false; }
+  wavLen = b64dec(q + 1, (uint8_t*)resp);
+  if (wavLen < 100 || memcmp(resp, "RIFF", 4) != 0) { jobErr = "Unknown voice format"; return false; }
+  return true;
+}
+
+void aiTask(void*) {
+  {
+    String reply;
+    jobOk = askGemini(reply) && makeVoice(reply);
+  }
+  jobDone = true;
+  vTaskDelete(nullptr);
+}
+
+// ---------- Link to Raad (ESP-NOW broadcast: mood only, no speech or keys) ----------
+const uint8_t ALL[6] = {255, 255, 255, 255, 255, 255};
+
+void linkBegin() {
+  if (esp_now_init() != ESP_OK) return;
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, ALL, 6);
+  peer.channel = 0;                 // follow the router's channel
+  peer.ifidx = WIFI_IF_STA;
+  esp_now_add_peer(&peer);
+}
+
+void linkSend() {
+  static uint32_t last = 0;
+  if (setupMode || millis() - last < 100) return;
+  last = millis();
+  Packet k;
+  memcpy(k.magic, "HOOT", 4);
+  k.mood = mateMood; k.talking = mateTalk;
+  esp_now_send(ALL, (const uint8_t*)&k, sizeof(k));
+}
+
+// ---------- Face ----------
+void drawFace(Mood m, bool talking) {
+  linkSend();
+  uint32_t t = millis();
+  bool blink = false;
+  if (t > nextBlink) {
+    blink = true;
+    if (t > nextBlink + 130) nextBlink = t + 2000 + random(3000);
+  }
+  uint16_t bg = TFT_BLACK, c = TFT_CYAN;
+  if (m == ANGRY) c = TFT_RED;
+  if (m == LOVE) c = 0xFB56;
+  if (m == LISTENING) c = TFT_GREEN;
+  if (m == THINKING) c = TFT_YELLOW;
+  canvas.fillScreen(bg);
+
+  int dx = (int)(sinf(t / 1300.0f) * 5), dy = (int)(sinf(t / 900.0f) * 3);
+  if (m == THINKING) { dx = (int)(sinf(t / 350.0f) * 16); dy = -8; }
+  int w = 54, h = 62;
+  if (m == SURPRISED || m == LISTENING) { w = 60; h = 72; }
+  if (m == SLEEPY) h = 16;
+  if (blink && m != HAPPY && m != LOVE) h = 6;
+
+  for (int i = 0; i < 2; i++) {
+    int x = (i ? 168 : 72) + dx, y = 58 + dy;
+    int in = i ? -1 : 1;                       // direction of the nose
+    if (m == LOVE) {
+      canvas.fillCircle(x - 14, y - 10, 16, c);
+      canvas.fillCircle(x + 14, y - 10, 16, c);
+      canvas.fillTriangle(x - 29, y - 3, x + 29, y - 3, x, y + 30, c);
+      continue;
+    }
+    canvas.fillRoundRect(x - w / 2, y - h / 2, w, h, h < 24 ? h / 2 : 16, c);
+    if (m == HAPPY) canvas.fillCircle(x, y + 26, 34, bg);
+    if (h > 24 && m == ANGRY)
+      canvas.fillTriangle(x - in * 32, y - 36, x + in * 32, y - 36, x + in * 32, y - 6, bg);
+    if (h > 24 && m == SAD)
+      canvas.fillTriangle(x + in * 32, y - 36, x - in * 32, y - 36, x - in * 32, y - 6, bg);
+  }
+  if (talking) {
+    int mh = 6 + abs((int)(sinf(t / 70.0f) * 14));
+    canvas.fillRoundRect(100, 116 - mh / 2, 40, mh, 3, c);
+  }
+  if (m == THINKING)
+    for (int i = 0; i < 3; i++)
+      canvas.fillCircle(104 + i * 16, 118, ((t / 250) % 3 == (uint32_t)i) ? 5 : 2, c);
+  if (duo) { canvas.setTextSize(1); canvas.setTextColor(0xFD20); canvas.setCursor(4, 4); canvas.print("DUO"); }
+  canvas.fillCircle(234, 6, 3, WiFi.status() == WL_CONNECTED ? TFT_GREEN : TFT_RED);
+  canvas.pushSprite(0, 0);
+}
+
+void message(const String& title, const String& body, uint16_t color) {
+  canvas.fillScreen(TFT_BLACK);
+  canvas.setTextWrap(true);
+  canvas.setTextColor(color);
+  canvas.setTextSize(2); canvas.setCursor(4, 4);  canvas.print(title);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.setTextSize(1); canvas.setCursor(4, 34); canvas.print(body);
+  canvas.pushSprite(0, 0);
+}
+
+void showError(const String& e) {
+  mateMood = SAD; mateTalk = false;
+  message("Error", e, TFT_RED);
+  uint32_t t = millis();
+  while (millis() - t < 6000) { M5.update(); linkSend(); if (M5.BtnA.wasPressed()) break; delay(10); }
+}
+
+// ---------- Setup page ----------
+const char PAGE[] = R"HTML(<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>HOOTY AI</title>
+<style>body{font-family:sans-serif;background:#0b1220;color:#eee;padding:20px;max-width:440px;margin:auto}
+input,button{width:100%;box-sizing:border-box;padding:12px;margin:6px 0 16px;border-radius:10px;border:0;font-size:16px}
+button{background:#22d3ee;font-weight:bold}</style><h2>إعداد هوتي</h2>
+<p>الحقل الفارغ يبقى على قيمته القديمة.</p><form method="post" action="/save">
+اسم الواي فاي (2.4GHz)<input name="s" maxlength="32">
+رمز الواي فاي<input name="p" type="password" maxlength="64">
+مفتاح Gemini API<input name="k" type="password" autocomplete="off">
+نموذج المحادثة (اختياري)<input name="c" dir="ltr" placeholder="gemini-3.8-flash">
+نموذج الصوت (اختياري)<input name="v" dir="ltr" placeholder="gemini-3.8-flash-lite-tts">
+<button>حفظ وتشغيل</button></form></html>)HTML";
+
+void saveArg(const char* arg, const char* key) {
+  String v = server.arg(arg); v.trim();
+  if (v.length()) prefs.putString(key, v);
+}
+
+void startSetup() {
+  setupMode = true;
+  WiFi.disconnect();
+  WiFi.mode(WIFI_AP);
+  apPass = String(10000000 + esp_random() % 90000000);
+  WiFi.softAP("HOOTY-AI", apPass.c_str());
+  server.on("/", HTTP_GET, []() { server.send(200, "text/html; charset=utf-8", PAGE); });
+  server.on("/save", HTTP_POST, []() {
+    saveArg("s", "ssid"); saveArg("p", "pass"); saveArg("k", "key");
+    saveArg("c", "chat"); saveArg("v", "tts");
+    server.send(200, "text/html; charset=utf-8", "<meta charset=utf-8><h2 dir=rtl>تم الحفظ، هوتي يشتغل هسه</h2>");
+    delay(800);
+    ESP.restart();
+  });
+  server.begin();
+  message("SETUP", "1) Connect phone to WiFi:\n\n   HOOTY-AI\n   Password: " + apPass +
+          "\n\n2) Open in browser:\n\n   http://192.168.4.1", TFT_CYAN);
+}
+
+// ---------- Conversation ----------
+bool startJob(int who, bool audio, bool last, int buf) {
+  jobWho = who; jobAudio = audio; jobLast = last; resp = bufs[buf];
+  jobDone = false; jobOk = false; jobErr = "";
+  if (xTaskCreatePinnedToCore(aiTask, "ai", 16384, nullptr, 1, nullptr, 0) == pdPASS) return true;
+  jobErr = "Not enough memory"; jobDone = true;
+  return false;
+}
+
+// Keeps both faces alive until the job ends; returns true if A was pressed
+bool waitJob(int who) {
+  bool stop = false;
+  while (!jobDone) {
+    M5.update();
+    if (M5.BtnA.wasPressed()) stop = true;
+    mateMood = who == 1 ? THINKING : (duo ? LISTENING : NEUTRAL);
+    mateTalk = false;
+    drawFace(who == 0 ? THINKING : LISTENING, false);
+    delay(30);
+  }
+  return stop;
+}
+
+// Records while A is held
+void listen() {
+  M5.Speaker.end();
+  M5.Mic.begin();
+  mateMood = duo ? LISTENING : NEUTRAL; mateTalk = false;
+  drawFace(LISTENING, false);
+  recN = 0;
+  uint32_t lastDraw = millis();
+  while (M5.BtnA.isPressed() && recN + CHUNK <= MAX_REC) {
+    if (M5.Mic.record(rec + 22 + recN, CHUNK, RATE)) recN += CHUNK;
+    M5.update();
+    if (millis() - lastDraw > 80) { drawFace(LISTENING, false); lastDraw = millis(); }
+  }
+  while (M5.Mic.isRecording()) delay(2);
+  M5.Mic.end();
+  M5.Speaker.begin();
+  M5.Speaker.setVolume(volume);
+}
+
+void talk() {
+  if (WiFi.status() != WL_CONNECTED) {
+    showError("WiFi is not connected.\n\nHold B for 2 seconds to open setup.");
+    return;
+  }
+  listen();
+  if (recN < RATE / 2) {                       // short tap: duo on/off
+    duo = !duo;
+    delay(300);
+    M5.Speaker.tone(duo ? 1600 : 700, 150);
+    return;
+  }
+
+  int total = duo ? DUO_REPLIES : 1, buf = 0;
+  dialog = "";
+  bool stop = false;
+  startJob(0, true, total == 1 && duo, buf);
+  for (int n = 0; n < total; n++) {
+    int who = n % 2;
+    stop = waitJob(who);
+    if (stop) break;
+    if (!jobOk) { showError(jobErr); break; }
+
+    Mood now = jobMood;
+    M5.Speaker.playWav((const uint8_t*)bufs[buf], wavLen);
+    if (n + 1 < total) {                       // prepare the next reply meanwhile
+      buf ^= 1;
+      startJob(1 - who, false, n + 2 == total, buf);
+    }
+    while (M5.Speaker.isPlaying()) {
+      M5.update();
+      if (M5.BtnA.wasPressed()) { stop = true; break; }
+      mateMood = who == 1 ? now : (duo ? LISTENING : NEUTRAL);
+      mateTalk = who == 1;
+      drawFace(who == 0 ? now : LISTENING, who == 0);
+      delay(30);
+    }
+    mood = who == 0 ? now : HAPPY;
+    if (stop) { M5.Speaker.stop(); break; }
+  }
+  if (!jobDone) waitJob(jobWho);               // never leave a job running
+  while (M5.BtnA.isPressed()) { M5.update(); delay(10); }
+  mateTalk = false;
+  mateMood = duo ? HAPPY : NEUTRAL;
+  moodUntil = millis() + 5000;
+}
+
+void setup() {
+  auto cfg = M5.config();
+  M5.begin(cfg);
+  M5.Display.setRotation(1);
+  canvas.setColorDepth(16);
+  canvas.createSprite(240, 135);
+  rec  = (int16_t*)ps_malloc((MAX_REC + 22) * 2);
+  bufs[0] = (char*)ps_malloc(RESP_CAP);
+  bufs[1] = (char*)ps_malloc(RESP_CAP);
+  if (!rec || !bufs[0] || !bufs[1]) {
+    message("PSRAM", "PSRAM is off.\nBuild with PSRAM = OPI.", TFT_RED);
+    while (true) delay(1000);
+  }
+  prefs.begin("hooty", false);
+  ssid = prefs.getString("ssid", "");
+  pass = prefs.getString("pass", "");
+  apiKey = prefs.getString("key", "");
+  chatModel = prefs.getString("chat", DEF_CHAT);
+  ttsModel = prefs.getString("tts", DEF_TTS);
+  M5.Speaker.setVolume(volume);
+  if (!ssid.length() || !apiKey.length()) { startSetup(); return; }
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  linkBegin();
+  lastUse = millis();
+}
+
+void loop() {
+  M5.update();
+  if (setupMode) { server.handleClient(); delay(2); return; }
+
+  if (M5.BtnB.pressedFor(2000)) { startSetup(); return; }
+  if (M5.BtnB.wasClicked()) {
+    volume = volume >= 250 ? 90 : volume + 80;   // 90, 170, 250
+    M5.Speaker.setVolume(volume);
+    M5.Speaker.tone(1200, 80);
+    lastUse = millis();
+  }
+  if (M5.BtnA.wasPressed()) { talk(); lastUse = millis(); }
+
+  float x, y, z;
+  if (M5.Imu.getAccel(&x, &y, &z) && x * x + y * y + z * z > 5.0f) {
+    mood = mateMood = SURPRISED; moodUntil = millis() + 2000; lastUse = millis();
+  }
+  if (millis() > moodUntil) mood = mateMood = (millis() - lastUse > 60000) ? SLEEPY : NEUTRAL;
+  drawFace(mood, false);
+  delay(25);
+}

@@ -1,0 +1,33 @@
+name: Build HOOTY and RAAD
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.2.0
+          arduino-cli lib install "M5Unified@0.2.13" "ArduinoJson@7.4.2" "U8g2"
+      - name: Compile HOOTY (M5StickS3)
+        run: |
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=8M,PartitionScheme=default_8MB,USBMode=hwcdc,CDCOnBoot=cdc" --output-dir build/hooty HOOTY_AI
+      - name: Compile RAAD (ESP32-S3-CAM)
+        run: |
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=default" --output-dir build/raad RAAD_CAM
+      - name: Collect
+        run: |
+          mkdir out
+          cp build/hooty/HOOTY_AI.ino.merged.bin out/1-HOOTY-M5StickS3.bin
+          cp build/raad/RAAD_CAM.ino.merged.bin out/2-RAAD-ESP32S3CAM.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HOOTY-RAAD
+          path: out/*.bin
+          if-no-files-found: error
