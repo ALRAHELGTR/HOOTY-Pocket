@@ -1,4 +1,4 @@
-// HOOTY AI v2.6 - M5StickS3 (brain and voice of both robots)
+// HOOTY AI v3.0 - M5StickS3 (brain and voice of both robots)
 // A hold = talk | A tap = duo on/off | A while running = stop
 // B click = volume | B hold 2s = setup
 #include <M5Unified.h>
@@ -34,6 +34,9 @@ const char* STYLES[2] = {"cute cheerful little robot, Iraqi Arabic accent",
 const char* PERSONAS[2] = {
   "انت هوتي، روبوت مكتبي صغير مرح وفضولي، صنعه فيصل بورشة 3DCRAFT. صاحبك روبوت ثاني اسمه رعد. ",
   "انت رعد، روبوت عصبي وساخر بس گلبه طيب، صنعه فيصل بورشة 3DCRAFT. صاحبك روبوت ثاني اسمه هوتي. "};
+const char* RULES_PC =
+  "احچي باللهجة العراقية، بجملة او جملتين قصار، بدون رموز او ايموجي، وبدون ما تكتب اسمك گبل الكلام. "
+  "اذا ما تعرف الجواب او ما سمعت زين، گول هذا بصراحة. بحقل reply جوابك، وبحقل emotion شعورك.";
 const char* RULES =
   "احچي باللهجة العراقية، بجملة او جملتين قصار، بدون رموز او ايموجي، وبدون ما تكتب اسمك گبل الكلام. "
   "اذا ما تعرف الجواب او ما سمعت زين، گول هذا بصراحة. "
@@ -42,7 +45,7 @@ const char* RULES =
 M5Canvas canvas(&M5.Display);
 Preferences prefs;
 WebServer server(80);
-String ssid, pass, apiKey, chatModel, ttsModel, azKey, azRegion;
+String ssid, pass, apiKey, chatModel, ttsModel, azKey, azRegion, olHost, olModel;
 String apPass;
 bool setupMode = false;
 
@@ -70,6 +73,7 @@ uint32_t moodUntil = 0, lastUse = 0, nextBlink = 2000;
 uint8_t  volume = 255;
 uint32_t tChat = 0, tVoice = 0, timesUntil = 0;   // how long the last reply took
 uint32_t beepUntil = 0;      // voice quota used up: talk in robot beeps until then
+bool     fromPC = false;      // last reply came from the computer (Ollama)
 
 // ---------- Base64 ----------
 const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -245,7 +249,7 @@ void remember(const String& u, const String& b) {
   hist[histN].user = u; hist[histN].bot = b; histN++;
 }
 
-bool askGemini(String& reply) {
+bool askGeminiFull(String& reply) {
   JsonDocument d;
   String sys = String(PERSONAS[jobWho]) + RULES;
   if (duo) sys += " هسه انت تسولف ويا صاحبك والمستخدم يسمعكم: علّق على آخر كلام، وانطي رأيك، ولا تكرر.";
@@ -304,6 +308,132 @@ bool askGemini(String& reply) {
     dialog += "\n" + String(NAMES[jobWho]) + ": " + reply;
   } else if (heard.length()) remember(heard, reply);
   return true;
+}
+
+// ---------- Computer brain (Ollama on the home WiFi) ----------
+// Plain HTTP POST to the computer; the reply goes into resp
+bool postLocal(const String& url, const String& body) {
+  esp_http_client_config_t cfg = {};
+  cfg.url = url.c_str();
+  cfg.method = HTTP_METHOD_POST;
+  cfg.timeout_ms = 90000;                 // first answer loads the model: slow
+  cfg.buffer_size = 4096;
+  cfg.buffer_size_tx = 2048;
+  lastCode = -1;
+  esp_http_client_handle_t c = esp_http_client_init(&cfg);
+  if (!c) { jobErr = "PC init failed"; return false; }
+  esp_http_client_set_header(c, "Content-Type", "application/json");
+  bool ok = esp_http_client_open(c, body.length()) == ESP_OK;
+  if (ok) ok = sendAll(c, body.c_str(), body.length());
+  if (ok) ok = esp_http_client_fetch_headers(c) >= 0;
+  if (!ok) { jobErr = "No connection to PC"; esp_http_client_cleanup(c); return false; }
+  size_t n = 0; int rd = 0;
+  while (n < RESP_CAP - 1) {
+    size_t want = RESP_CAP - 1 - n; if (want > 4096) want = 4096;
+    rd = esp_http_client_read(c, resp + n, want);
+    if (rd <= 0) break;
+    n += rd;
+  }
+  resp[n] = 0;
+  lastCode = esp_http_client_get_status_code(c);
+  esp_http_client_cleanup(c);
+  if (lastCode != 200) { jobErr = "PC HTTP " + String(lastCode); return false; }
+  return true;
+}
+
+// Gemini only writes down what it heard (no thinking about the answer)
+bool transcribe(String& heard) {
+  JsonDocument d;
+  d["system_instruction"]["parts"][0]["text"] =
+    "اكتب الكلام اللي بالتسجيل حرفياً بنفس اللهجة. لا تجاوب ولا تضيف شي. اذا ماكو كلام واضح لا تكتب شي.";
+  d["contents"][0]["role"] = "user";
+  d["contents"][0]["parts"][0]["inline_data"]["mime_type"] = "audio/wav";
+  d["contents"][0]["parts"][0]["inline_data"]["data"] = "@@AUDIO@@";
+  d["generation_config"]["thinkingConfig"]["thinkingLevel"] = "low";
+  String body; serializeJson(d, body);
+  int p = body.indexOf("@@AUDIO@@");
+  uint8_t* wav = (uint8_t*)rec;
+  wavHeader(wav, recN * 2);
+  if (!post(false, body.substring(0, p), wav, 44 + recN * 2, body.substring(p + 9))) { jobErr = "Hear " + jobErr; return false; }
+  JsonDocument r;
+  if (deserializeJson(r, (const char*)resp)) { jobErr = "Bad reply"; return false; }
+  heard = "";
+  for (JsonObject part : r["candidates"][0]["content"]["parts"].as<JsonArray>()) {
+    bool thought = part["thought"] | false;
+    if (!thought) heard += part["text"] | "";
+  }
+  heard.trim();
+  return true;
+}
+
+// The computer thinks of the answer (JSON: reply + emotion)
+bool askPC(const String& sys, const String& user, String& reply, String& emo) {
+  JsonDocument d;
+  d["model"] = olModel;
+  d["stream"] = false;
+  d["keep_alive"] = "30m";
+  d["options"]["num_predict"] = 160;
+  d["options"]["temperature"] = 0.8;
+  int k = 0;
+  d["messages"][k]["role"] = "system";
+  d["messages"][k++]["content"] = sys;
+  for (int i = 0; !duo && i < histN; i++) {
+    d["messages"][k]["role"] = "user";
+    d["messages"][k++]["content"] = hist[i].user;
+    d["messages"][k]["role"] = "assistant";
+    d["messages"][k++]["content"] = hist[i].bot;
+  }
+  d["messages"][k]["role"] = "user";
+  d["messages"][k]["content"] = user;
+  JsonObject f = d["format"].to<JsonObject>();
+  f["type"] = "object";
+  f["properties"]["reply"]["type"] = "string";
+  f["properties"]["emotion"]["type"] = "string";
+  const char* em[] = {"neutral", "happy", "sad", "angry", "surprised", "love", "sleepy"};
+  for (int i = 0; i < 7; i++) f["properties"]["emotion"]["enum"][i] = em[i];
+  f["required"][0] = "reply"; f["required"][1] = "emotion";
+  String body; serializeJson(d, body);
+  if (!postLocal("http://" + olHost + "/api/chat", body)) return false;
+  JsonDocument r;
+  if (deserializeJson(r, (const char*)resp)) { jobErr = "PC bad reply"; return false; }
+  String txt = r["message"]["content"] | "";
+  JsonDocument a;
+  if (txt.length() == 0 || deserializeJson(a, txt)) { jobErr = "PC empty reply"; return false; }
+  reply = a["reply"] | "";
+  emo = a["emotion"] | "neutral";
+  reply.trim();
+  if (reply.length() == 0) { jobErr = "PC empty reply"; return false; }
+  return true;
+}
+
+// Brain order: computer (if set and reachable) -> Gemini
+bool askGemini(String& reply) {
+  fromPC = false;
+  if (olHost.length()) {
+    String heard;
+    if (jobAudio) {
+      if (!transcribe(heard)) return false;
+      if (heard.length() == 0) heard = "(ما انسمع كلام واضح)";
+    }
+    String sys = String(PERSONAS[jobWho]) + RULES_PC;
+    if (duo) sys += " هسه انت تسولف ويا صاحبك والمستخدم يسمعكم: علّق على آخر كلام، وانطي رأيك، ولا تكرر.";
+    if (jobLast) sys += " هذا آخر رد، اختم السالفة بلطافة.";
+    String user = heard;
+    if (duo) {
+      if (jobAudio) dialog = "الموضوع من المستخدم: " + heard;
+      user = dialog + "\nهسه دورك يا " + NAMES[jobWho] + ".";
+    }
+    String emo;
+    if (askPC(sys, user, reply, emo)) {
+      fromPC = true;
+      jobMood = toMood(emo);
+      if (duo) dialog += "\n" + String(NAMES[jobWho]) + ": " + reply;
+      else remember(heard, reply);
+      return true;
+    }
+    // computer is off or busy: Gemini answers instead
+  }
+  return askGeminiFull(reply);
 }
 
 // Makes the voice as loud as it can go without clipping (up to 4x)
@@ -518,7 +648,7 @@ void drawFace(Mood m, bool talking) {
   canvas.fillCircle(234, 6, 3, WiFi.status() == WL_CONNECTED ? TFT_GREEN : TFT_RED);
   if (millis() < timesUntil && tChat) {        // last reply: thinking time + voice time
     canvas.setTextSize(1); canvas.setTextColor(TFT_DARKGREY); canvas.setCursor(4, 126);
-    canvas.printf("chat %.1fs  voice %.1fs", tChat / 1000.0f, tVoice / 1000.0f);
+    canvas.printf("%s %.1fs  voice %.1fs", fromPC ? "pc" : "chat", tChat / 1000.0f, tVoice / 1000.0f);
   }
   canvas.pushSprite(0, 0);
 }
@@ -554,6 +684,8 @@ button{background:#22d3ee;font-weight:bold}</style><h2>إعداد هوتي</h2>
 نموذج الصوت (اختياري)<input name="v" dir="ltr" placeholder="gemini-3.8-flash-lite-tts">
 مفتاح Azure Speech (للصوت العراقي)<input name="ak" type="password" autocomplete="off">
 منطقة Azure (Region)<input name="ar" dir="ltr" placeholder="westeurope">
+عنوان الحاسبة Ollama (اكتب - حتى تطفيه)<input name="oh" dir="ltr" placeholder="192.168.1.50:11434">
+موديل الحاسبة<input name="om" dir="ltr" placeholder="command-r7b-arabic">
 <button>حفظ وتشغيل</button></form></html>)HTML";
 
 void saveArg(const char* arg, const char* key) {
@@ -572,6 +704,7 @@ void startSetup() {
     saveArg("s", "ssid"); saveArg("p", "pass"); saveArg("k", "key");
     saveArg("c", "chat"); saveArg("v", "tts");
     saveArg("ak", "azkey"); saveArg("ar", "azreg");
+    saveArg("oh", "olhost"); saveArg("om", "olmodel");
     server.send(200, "text/html; charset=utf-8", "<meta charset=utf-8><h2 dir=rtl>تم الحفظ، هوتي يشتغل هسه</h2>");
     delay(800);
     ESP.restart();
@@ -715,6 +848,11 @@ void setup() {
   azKey = prefs.getString("azkey", "");
   azRegion = prefs.getString("azreg", "");
   azRegion.toLowerCase(); azRegion.replace(" ", "");
+  olHost = prefs.getString("olhost", "");
+  olHost.replace("http://", ""); olHost.replace(" ", "");
+  if (olHost == "-") olHost = "";
+  if (olHost.length() && olHost.indexOf(':') < 0) olHost += ":11434";
+  olModel = prefs.getString("olmodel", "command-r7b-arabic");
   volume = prefs.getUChar("vol", 255);
   M5.Speaker.setVolume(volume);
   if (!ssid.length() || !apiKey.length()) { startSetup(); return; }
