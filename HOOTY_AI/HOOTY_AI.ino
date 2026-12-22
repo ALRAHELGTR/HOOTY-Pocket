@@ -1,4 +1,4 @@
-// HOOTY AI v3.0 - M5StickS3 (brain and voice of both robots)
+// HOOTY AI v3.1 - M5StickS3 (brain and voice of both robots)
 // A hold = talk | A tap = duo on/off | A while running = stop
 // B click = volume | B hold 2s = setup
 #include <M5Unified.h>
@@ -372,7 +372,7 @@ bool askPC(const String& sys, const String& user, String& reply, String& emo) {
   d["model"] = olModel;
   d["stream"] = false;
   d["keep_alive"] = "30m";
-  d["options"]["num_predict"] = 160;
+  d["options"]["num_predict"] = 100;      // short replies come faster
   d["options"]["temperature"] = 0.8;
   int k = 0;
   d["messages"][k]["role"] = "system";
@@ -436,7 +436,7 @@ bool askGemini(String& reply) {
   return askGeminiFull(reply);
 }
 
-// Makes the voice as loud as it can go without clipping (up to 4x)
+// Makes the voice as loud as it can go: normalize up to 6x + soft limiter
 void louder(uint8_t* wav, size_t len) {
   size_t p = 12;
   while (p + 8 < len && memcmp(wav + p, "data", 4) != 0) {
@@ -448,12 +448,13 @@ void louder(uint8_t* wav, size_t len) {
   size_t n = (len - p - 8) / 2;
   int peak = 1;
   for (size_t i = 0; i < n; i++) { int v = abs((int)smp[i]); if (v > peak) peak = v; }
-  float g = 31000.0f / peak;
-  if (g > 4.0f) g = 4.0f;
-  if (g <= 1.05f) return;
+  float g = 32000.0f / peak;
+  if (g > 6.0f) g = 6.0f;
+  // normalize, then a soft limiter: quiet parts get louder, peaks never clip
+  const float drive = 2.2f, norm = 1.0f / tanhf(drive);
   for (size_t i = 0; i < n; i++) {
-    int v = (int)(smp[i] * g);
-    smp[i] = v > 32767 ? 32767 : (v < -32767 ? -32767 : v);
+    float x = smp[i] * g / 32767.0f;
+    smp[i] = (int16_t)(32000.0f * tanhf(drive * x) * norm);
   }
 }
 
