@@ -1,4 +1,4 @@
-// HOOTY AI v3.1 - M5StickS3 (brain and voice of both robots)
+// HOOTY AI v3.2 - M5StickS3 (brain and voice of both robots)
 // A hold = talk | A tap = duo on/off | A while running = stop
 // B click = volume | B hold 2s = setup
 #include <M5Unified.h>
@@ -367,16 +367,21 @@ bool transcribe(String& heard) {
 }
 
 // The computer thinks of the answer (JSON: reply + emotion)
+// model "studio" = use the robots made in HOOTY Studio on the computer (hooty / raad);
+// their personality lives in the model, so no system prompt is sent (it would replace it)
 bool askPC(const String& sys, const String& user, String& reply, String& emo) {
   JsonDocument d;
-  d["model"] = olModel;
+  bool studio = olModel == "studio";
+  d["model"] = studio ? (jobWho ? "raad" : "hooty") : olModel;
   d["stream"] = false;
   d["keep_alive"] = "30m";
   d["options"]["num_predict"] = 100;      // short replies come faster
   d["options"]["temperature"] = 0.8;
   int k = 0;
-  d["messages"][k]["role"] = "system";
-  d["messages"][k++]["content"] = sys;
+  if (!studio) {
+    d["messages"][k]["role"] = "system";
+    d["messages"][k++]["content"] = sys;
+  }
   for (int i = 0; !duo && i < histN; i++) {
     d["messages"][k]["role"] = "user";
     d["messages"][k++]["content"] = hist[i].user;
@@ -384,7 +389,11 @@ bool askPC(const String& sys, const String& user, String& reply, String& emo) {
     d["messages"][k++]["content"] = hist[i].bot;
   }
   d["messages"][k]["role"] = "user";
-  d["messages"][k]["content"] = user;
+  String note;
+  if (studio && duo) note = "(انت تسولف ويا صاحبك والمستخدم يسمعكم: علّق على آخر كلام، وانطي رأيك، ولا تكرر.";
+  if (studio && jobLast) note += note.length() ? " هذا آخر رد، اختم السالفة بلطافة." : "(هذا آخر رد، اختم السالفة بلطافة.";
+  if (note.length()) note += ")\n";
+  d["messages"][k]["content"] = note + user;
   JsonObject f = d["format"].to<JsonObject>();
   f["type"] = "object";
   f["properties"]["reply"]["type"] = "string";
@@ -686,7 +695,7 @@ button{background:#22d3ee;font-weight:bold}</style><h2>إعداد هوتي</h2>
 مفتاح Azure Speech (للصوت العراقي)<input name="ak" type="password" autocomplete="off">
 منطقة Azure (Region)<input name="ar" dir="ltr" placeholder="westeurope">
 عنوان الحاسبة Ollama (اكتب - حتى تطفيه)<input name="oh" dir="ltr" placeholder="192.168.1.50:11434">
-موديل الحاسبة<input name="om" dir="ltr" placeholder="command-r7b-arabic">
+موديل الحاسبة (اكتب studio حتى ياخذ الشخصيات من HOOTY Studio)<input name="om" dir="ltr" placeholder="gemma3:4b">
 <button>حفظ وتشغيل</button></form></html>)HTML";
 
 void saveArg(const char* arg, const char* key) {
@@ -853,7 +862,8 @@ void setup() {
   olHost.replace("http://", ""); olHost.replace(" ", "");
   if (olHost == "-") olHost = "";
   if (olHost.length() && olHost.indexOf(':') < 0) olHost += ":11434";
-  olModel = prefs.getString("olmodel", "command-r7b-arabic");
+  olModel = prefs.getString("olmodel", "gemma3:4b");
+  olModel.trim(); olModel.toLowerCase();
   volume = prefs.getUChar("vol", 255);
   M5.Speaker.setVolume(volume);
   if (!ssid.length() || !apiKey.length()) { startSetup(); return; }
