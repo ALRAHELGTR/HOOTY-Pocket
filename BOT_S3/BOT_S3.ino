@@ -1,5 +1,6 @@
-// HOOTY BOT v1.3 - ESP32-S3 DevKitC (N16R8) + 1.3" OLED (SH1106) + MAX9814 mic + MAX98357A amp
+// HOOTY BOT v1.4 - ESP32-S3 DevKitC (N16R8) + 1.3" OLED (SH1106) + MAX9814 mic + MAX98357A amp
 // BOOT button: hold = talk | 3 quick taps = setup page
+// Says hello at start; talks with HOOTY (M5) in its DUO mode, found over ESP-NOW on the same WiFi
 // Wiring: OLED SDA 8 / SCL 9 | MIC OUT 4 | AMP BCLK 15 / LRC 16 / DIN 7 / SD 5 (amp is off while quiet)
 #include <WiFi.h>
 #include <WebServer.h>
@@ -8,6 +9,7 @@
 #include <Wire.h>
 #include <U8g2lib.h>
 #include <ESP_I2S.h>
+#include <esp_now.h>
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 
@@ -15,6 +17,7 @@ const int PIN_BTN = 0, PIN_MIC = 4, PIN_BCLK = 15, PIN_LRC = 16, PIN_DIN = 7, PI
 
 enum Mood { NEUTRAL, HAPPY, SAD, ANGRY, SURPRISED, LOVE, SLEEPY, THINKING, LISTENING };
 struct Turn { String user; String bot; };
+struct BotBeacon { char magic[4]; uint8_t ip[4]; char name[40]; };   // same as in HOOTY_AI
 
 const char* DEF_CHAT = "gemini-3.8-flash";
 const char* DEF_TTS  = "gemini-3.8-flash-lite-tts";
@@ -54,7 +57,9 @@ int      histN = 0;
 
 volatile bool jobDone = true, speaking = false;
 bool     jobOk = false, fromPC = false;
-String   jobErr;
+String   jobErr, jobEmo;
+String   duoDialog, duoMate, duoReply, greetText;
+bool     duoLast = false, nowOk = false;
 Mood     jobMood = NEUTRAL, mood = NEUTRAL;
 uint32_t tChat = 0, tVoice = 0, timesUntil = 0, moodUntil = 0, lastUse = 0, nextBlink = 2000;
 int      lastCode = 0;
@@ -344,18 +349,18 @@ bool transcribe(String& heard) {
 
 // The computer thinks of the answer (JSON: reply + emotion).
 // If the personality box is empty, no system prompt is sent, so a model made in HOOTY Studio keeps its own.
-bool askPC(const String& user, String& reply, String& emo) {
+bool askPC(const String& sys, const String& user, bool useHist, String& reply, String& emo) {
   JsonDocument d;
   d["model"] = olModel;
   d["stream"] = false;
   d["keep_alive"] = "30m";
   d["options"]["num_predict"] = 100;
   int k = 0;
-  if (persona.length()) {
+  if (sys.length()) {
     d["messages"][k]["role"] = "system";
-    d["messages"][k++]["content"] = who() + RULES_PC;
+    d["messages"][k++]["content"] = sys;
   }
-  for (int i = 0; i < histN; i++) {
+  for (int i = 0; useHist && i < histN; i++) {
     d["messages"][k]["role"] = "user";
     d["messages"][k++]["content"] = hist[i].user;
     d["messages"][k]["role"] = "assistant";
@@ -391,7 +396,7 @@ bool askBrain(String& reply) {
     String heard, emo;
     if (!transcribe(heard)) return false;
     if (heard.length() == 0) heard = "(ما انسمع كلام واضح)";
-    if (askPC(heard, reply, emo)) {
+    if (askPC(persona.length() ? who() + RULES_PC : String(""), heard, true, reply, emo)) {
       fromPC = true;
       jobMood = toMood(emo);
       remember(heard, reply);
@@ -399,6 +404,72 @@ bool askBrain(String& reply) {
     }
   }
   return askGeminiFull(reply);
+}
+
+// ---------- Talking with HOOTY (M5) ----------
+// Answers the talk so far (text in, reply + emotion out): computer first, then Gemini
+bool askDuo(String& reply) {
+  String sys = who() + RULES_PC + " هسه تسولف ويا صاحبك " + duoMate +
+               " والمستخدم يسمعكم: علّق على آخر كلام، وانطي رأيك، ولا تكرر.";
+  if (duoLast) sys += " هذا آخر رد، اختم السالفة بلطافة.";
+  String user = duoDialog + "\nهسه دورك يا " + botName + ".";
+  fromPC = false;
+  if (olHost.length() && askPC(sys, user, false, reply, jobEmo)) { fromPC = true; jobMood = toMood(jobEmo); return true; }
+
+  JsonDocument d;
+  d["system_instruction"]["parts"][0]["text"] = sys;
+  d["contents"][0]["role"] = "user";
+  d["contents"][0]["parts"][0]["text"] = user;
+  d["generation_config"]["response_mime_type"] = "application/json";
+  JsonObject s = d["generation_config"]["response_schema"].to<JsonObject>();
+  s["type"] = "OBJECT";
+  s["properties"]["reply"]["type"] = "STRING";
+  s["properties"]["emotion"]["type"] = "STRING";
+  s["properties"]["emotion"]["format"] = "enum";
+  const char* em[] = {"neutral", "happy", "sad", "angry", "surprised", "love", "sleepy"};
+  for (int i = 0; i < 7; i++) s["properties"]["emotion"]["enum"][i] = em[i];
+  s["required"][0] = "reply"; s["required"][1] = "emotion";
+  d["generation_config"]["thinkingConfig"]["thinkingLevel"] = "low";
+  String body; serializeJson(d, body);
+  if (!post(false, body, nullptr, 0, "")) { jobErr = "Chat " + jobErr; return false; }
+  JsonDocument r;
+  if (deserializeJson(r, (const char*)resp)) { jobErr = "Bad reply"; return false; }
+  String txt;
+  for (JsonObject part : r["candidates"][0]["content"]["parts"].as<JsonArray>()) {
+    bool thought = part["thought"] | false;
+    if (!thought) txt += part["text"] | "";
+  }
+  JsonDocument a;
+  if (txt.length() == 0 || deserializeJson(a, txt)) { jobErr = "Empty reply"; return false; }
+  reply = a["reply"] | "";
+  jobEmo = a["emotion"] | "neutral";
+  if (reply.length() == 0) { jobErr = "Empty reply"; return false; }
+  jobMood = toMood(jobEmo);
+  return true;
+}
+
+// Tells HOOTY "I am here" (address + name) every 3 s, so it can pass the talk to this board
+const uint8_t ALL[6] = {255, 255, 255, 255, 255, 255};
+
+void beaconBegin() {
+  if (esp_now_init() != ESP_OK) return;
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, ALL, 6);
+  peer.channel = 0;                            // follow the router's channel
+  peer.ifidx = WIFI_IF_STA;
+  nowOk = esp_now_add_peer(&peer) == ESP_OK;
+}
+
+void beaconSend() {
+  static uint32_t last = 0;
+  if (!nowOk || setupMode || WiFi.status() != WL_CONNECTED || millis() - last < 3000) return;
+  last = millis();
+  BotBeacon b = {};
+  memcpy(b.magic, "BOTS", 4);
+  IPAddress ip = WiFi.localIP();
+  for (int i = 0; i < 4; i++) b.ip[i] = ip[i];
+  strncpy(b.name, botName.c_str(), sizeof(b.name) - 1);
+  esp_now_send(ALL, (const uint8_t*)&b, sizeof(b));
 }
 
 // ---------- Speaker (I2S to MAX98357A) ----------
@@ -514,6 +585,50 @@ bool geminiSpeak(const String& text) {
 bool makeVoice(const String& text) {
   if (azKey.length() && azRegion.length() && azureSpeak(text)) return true;
   return geminiSpeak(text);
+}
+
+void duoTask(void*) {
+  {
+    String reply;
+    uint32_t t0 = millis();
+    jobEmo = "neutral";
+    jobOk = askDuo(reply);
+    tChat = millis() - t0;
+    if (jobOk) {
+      duoReply = reply;
+      t0 = millis();
+      jobOk = makeVoice(reply);
+      tVoice = millis() - t0;
+    }
+  }
+  jobDone = true;
+  vTaskDelete(nullptr);
+}
+
+void greetTask(void*) {
+  jobOk = makeVoice(greetText);
+  jobDone = true;
+  vTaskDelete(nullptr);
+}
+
+// Little happy chirp (used for hello when there is no Azure key, to save the Gemini voice quota)
+void chirp() {
+  static int16_t b[256];
+  ampOn();
+  const float notes[] = {880, 1175, 1568};
+  float ph = 0;
+  for (float f : notes) {
+    int n = OUT_RATE / 9;
+    for (int i = 0; i < n;) {
+      int k = 0;
+      while (i < n && k < 256) {
+        ph += 6.2832f * f / OUT_RATE; if (ph > 6.2832f) ph -= 6.2832f;
+        b[k++] = (int16_t)(sinf(ph) * 9000); i++;
+      }
+      outWrite(b, k);
+    }
+  }
+  ampOff();
 }
 
 void aiTask(void*) {
@@ -669,6 +784,28 @@ void webBegin() {
   if (started) return;
   started = true;
   server.on("/", HTTP_GET, []() { server.send(200, "text/html; charset=utf-8", PAGE); });
+  // HOOTY (M5) sends the talk so far; this board thinks, says its turn, then answers with the text
+  server.on("/duo", HTTP_POST, []() {
+    if (!jobDone) { server.send(503, "application/json", "{\"ok\":false,\"error\":\"busy\"}"); return; }
+    JsonDocument q;
+    if (deserializeJson(q, server.arg("plain"))) { server.send(400, "application/json", "{\"ok\":false,\"error\":\"bad json\"}"); return; }
+    duoDialog = q["dialog"] | "";
+    duoMate = q["mate"] | "هوتي";
+    duoLast = q["last"] | false;
+    duoReply = "";
+    jobDone = false; jobOk = false; jobErr = ""; speaking = false;
+    if (xTaskCreatePinnedToCore(duoTask, "duo", 16384, nullptr, 1, nullptr, 0) != pdPASS) {
+      jobDone = true;
+      server.send(500, "application/json", "{\"ok\":false,\"error\":\"memory\"}");
+      return;
+    }
+    while (!jobDone) { drawFace(speaking ? jobMood : THINKING, speaking); delay(30); }
+    JsonDocument a;
+    a["ok"] = jobOk; a["reply"] = duoReply; a["emotion"] = jobEmo; a["error"] = jobErr;
+    String out; serializeJson(a, out);
+    server.send(200, "application/json; charset=utf-8", out);
+    mood = jobMood; moodUntil = millis() + 5000; timesUntil = millis() + 6000; lastUse = millis();
+  });
   server.on("/save", HTTP_POST, []() {
     saveArg("s", "ssid"); saveArg("p", "pass"); saveArg("k", "key");
     saveArg("ak", "azkey"); saveArg("ar", "azreg"); saveArg("av", "azvoice"); saveArg("ap", "azpitch");
@@ -823,7 +960,21 @@ void setup() {
   }
   if (WiFi.status() == WL_CONNECTED) {
     message("Ready", "Settings page:\nhttp://" + WiFi.localIP().toString() + "\n\nHold BOOT to talk");
-    delay(3500);
+    beaconBegin();
+    delay(2500);
+    // Hello: Azure voice if set (free and fast), otherwise a chirp to keep the Gemini voice quota for answers
+    if (azKey.length() && azRegion.length()) {
+      greetText = "هلا بيكم، آني " + botName + "، صنعني فيصل بورشة ثري دي كرافت. اضغط الزر وخليه مضغوط، واحچي وياي. "
+                  "واذا هوتي يمي، اضغط زره ضغطة قصيرة ونسولف سوا.";
+      jobDone = false; jobOk = false; speaking = false;
+      if (xTaskCreatePinnedToCore(greetTask, "hi", 16384, nullptr, 1, nullptr, 0) == pdPASS) {
+        while (!jobDone) { drawFace(speaking ? HAPPY : NEUTRAL, speaking); delay(30); }
+      } else jobDone = true;
+    } else {
+      drawFace(HAPPY, false);
+      chirp();
+    }
+    mood = HAPPY; moodUntil = millis() + 4000;
   } else {
     startSetup();
     return;
@@ -834,6 +985,7 @@ void setup() {
 void loop() {
   server.handleClient();
   if (setupMode) { delay(2); return; }
+  beaconSend();
 
   static int taps = 0;
   static uint32_t lastTap = 0;

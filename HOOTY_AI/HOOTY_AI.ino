@@ -1,4 +1,4 @@
-// HOOTY AI v3.2 - M5StickS3 (brain and voice of both robots)
+// HOOTY AI v3.3 - M5StickS3 (brain and voice of both robots; talks with HOOTY BOT boards like Hala)
 // A hold = talk | A tap = duo on/off | A while running = stop
 // B click = volume | B hold 2s = setup
 #include <M5Unified.h>
@@ -13,6 +13,7 @@
 enum Mood { NEUTRAL, HAPPY, SAD, ANGRY, SURPRISED, LOVE, SLEEPY, THINKING, LISTENING };
 struct Turn { String user; String bot; };
 struct Packet { char magic[4]; uint8_t mood; uint8_t talking; };   // same as in RAAD_CAM
+struct BotBeacon { char magic[4]; uint8_t ip[4]; char name[40]; };  // sent by HOOTY BOT boards
 
 const char* DEF_CHAT = "gemini-3.8-flash";
 const char* DEF_TTS  = "gemini-3.8-flash-lite-tts";
@@ -74,6 +75,20 @@ uint8_t  volume = 255;
 uint32_t tChat = 0, tVoice = 0, timesUntil = 0;   // how long the last reply took
 uint32_t beepUntil = 0;      // voice quota used up: talk in robot beeps until then
 bool     fromPC = false;      // last reply came from the computer (Ollama)
+bool     jobRemote = false;   // last reply was said by the mate board (Hala) on its own speaker
+
+// ---------- Mate board (HOOTY BOT, e.g. Hala) found over ESP-NOW ----------
+volatile uint32_t mateSeen = 0;
+uint8_t  mateIp[4];
+char     mateNameBuf[40];
+bool mateHere() { return mateSeen && millis() - mateSeen < 15000; }
+String mateName() { return mateHere() ? String(mateNameBuf) : String(NAMES[1]); }
+String nameOf(int who) { return who ? mateName() : String(NAMES[0]); }
+String personaOf(int who) {
+  String p = PERSONAS[who];
+  if (!who) p.replace("رعد", mateName());
+  return p;
+}
 
 // ---------- Base64 ----------
 const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -251,7 +266,7 @@ void remember(const String& u, const String& b) {
 
 bool askGeminiFull(String& reply) {
   JsonDocument d;
-  String sys = String(PERSONAS[jobWho]) + RULES;
+  String sys = personaOf(jobWho) + RULES;
   if (duo) sys += " هسه انت تسولف ويا صاحبك والمستخدم يسمعكم: علّق على آخر كلام، وانطي رأيك، ولا تكرر.";
   if (jobLast) sys += " هذا آخر رد، اختم السالفة بلطافة.";
   d["system_instruction"]["parts"][0]["text"] = sys;
@@ -267,7 +282,7 @@ bool askGeminiFull(String& reply) {
     d["contents"][k]["parts"][0]["inline_data"]["mime_type"] = "audio/wav";
     d["contents"][k]["parts"][0]["inline_data"]["data"] = "@@AUDIO@@";
   } else {
-    d["contents"][k]["parts"][0]["text"] = dialog + "\nهسه دورك يا " + NAMES[jobWho] + ".";
+    d["contents"][k]["parts"][0]["text"] = dialog + "\nهسه دورك يا " + nameOf(jobWho) + ".";
   }
   d["generation_config"]["response_mime_type"] = "application/json";
   JsonObject s = d["generation_config"]["response_schema"].to<JsonObject>();
@@ -305,7 +320,7 @@ bool askGeminiFull(String& reply) {
   jobMood = toMood(emo);
   if (duo) {
     if (jobAudio) dialog = "الموضوع من المستخدم: " + heard;
-    dialog += "\n" + String(NAMES[jobWho]) + ": " + reply;
+    dialog += "\n" + nameOf(jobWho) + ": " + reply;
   } else if (heard.length()) remember(heard, reply);
   return true;
 }
@@ -424,19 +439,19 @@ bool askGemini(String& reply) {
       if (!transcribe(heard)) return false;
       if (heard.length() == 0) heard = "(ما انسمع كلام واضح)";
     }
-    String sys = String(PERSONAS[jobWho]) + RULES_PC;
+    String sys = personaOf(jobWho) + RULES_PC;
     if (duo) sys += " هسه انت تسولف ويا صاحبك والمستخدم يسمعكم: علّق على آخر كلام، وانطي رأيك، ولا تكرر.";
     if (jobLast) sys += " هذا آخر رد، اختم السالفة بلطافة.";
     String user = heard;
     if (duo) {
       if (jobAudio) dialog = "الموضوع من المستخدم: " + heard;
-      user = dialog + "\nهسه دورك يا " + NAMES[jobWho] + ".";
+      user = dialog + "\nهسه دورك يا " + nameOf(jobWho) + ".";
     }
     String emo;
     if (askPC(sys, user, reply, emo)) {
       fromPC = true;
       jobMood = toMood(emo);
-      if (duo) dialog += "\n" + String(NAMES[jobWho]) + ": " + reply;
+      if (duo) dialog += "\n" + nameOf(jobWho) + ": " + reply;
       else remember(heard, reply);
       return true;
     }
@@ -569,16 +584,42 @@ bool makeVoice(const String& text) {
   return true;
 }
 
+// The mate board thinks and speaks its own turn; returns after it has finished talking
+bool askMate(String& reply) {
+  while (M5.Speaker.isPlaying()) vTaskDelay(20 / portTICK_PERIOD_MS);   // let Hooty finish first
+  JsonDocument d;
+  d["dialog"] = dialog;
+  d["mate"] = NAMES[0];
+  d["last"] = jobLast;
+  String body; serializeJson(d, body);
+  char url[40];
+  snprintf(url, sizeof(url), "http://%u.%u.%u.%u/duo", mateIp[0], mateIp[1], mateIp[2], mateIp[3]);
+  if (!postLocal(url, body)) { jobErr = "Mate " + jobErr; return false; }
+  JsonDocument a;
+  if (deserializeJson(a, (const char*)resp)) { jobErr = "Mate bad reply"; return false; }
+  if (!(a["ok"] | false)) { jobErr = "Mate: " + String(a["error"] | ""); return false; }
+  reply = a["reply"] | "";
+  jobMood = toMood(a["emotion"] | "neutral");
+  dialog += "\n" + mateName() + ": " + reply;
+  return true;
+}
+
 void aiTask(void*) {
   {
     String reply;
     uint32_t t0 = millis();
-    jobOk = askGemini(reply);
-    tChat = millis() - t0;
-    if (jobOk) {
-      t0 = millis();
-      jobOk = makeVoice(reply);
-      tVoice = millis() - t0;
+    jobRemote = false;
+    if (duo && jobWho == 1 && !jobAudio && mateHere() && askMate(reply)) {
+      jobRemote = true; jobOk = true;           // already said on the mate's speaker
+      tChat = millis() - t0; tVoice = 0;
+    } else {
+      jobOk = askGemini(reply);
+      tChat = millis() - t0;
+      if (jobOk) {
+        t0 = millis();
+        jobOk = makeVoice(reply);
+        tVoice = millis() - t0;
+      }
     }
   }
   jobDone = true;
@@ -588,8 +629,18 @@ void aiTask(void*) {
 // ---------- Link to Raad (ESP-NOW broadcast: mood only, no speech or keys) ----------
 const uint8_t ALL[6] = {255, 255, 255, 255, 255, 255};
 
+// A HOOTY BOT board says "I am here" every 3 s: remember its address and name
+void onRecv(const esp_now_recv_info_t*, const uint8_t* data, int len) {
+  if (len != (int)sizeof(BotBeacon) || memcmp(data, "BOTS", 4) != 0) return;
+  const BotBeacon* b = (const BotBeacon*)data;
+  memcpy(mateIp, b->ip, 4);
+  memcpy(mateNameBuf, b->name, 39); mateNameBuf[39] = 0;
+  mateSeen = millis();
+}
+
 void linkBegin() {
   if (esp_now_init() != ESP_OK) return;
+  esp_now_register_recv_cb(onRecv);
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, ALL, 6);
   peer.channel = 0;                 // follow the router's channel
@@ -653,7 +704,7 @@ void drawFace(Mood m, bool talking) {
   if (m == THINKING)
     for (int i = 0; i < 3; i++)
       canvas.fillCircle(104 + i * 16, 118, ((t / 250) % 3 == (uint32_t)i) ? 5 : 2, c);
-  if (duo) { canvas.setTextSize(1); canvas.setTextColor(0xFD20); canvas.setCursor(4, 4); canvas.print("DUO"); }
+  if (duo) { canvas.setTextSize(1); canvas.setTextColor(0xFD20); canvas.setCursor(4, 4); canvas.print(mateHere() ? "DUO + BOT" : "DUO"); }
   if (millis() < beepUntil) { canvas.setTextSize(1); canvas.setTextColor(0xFD20); canvas.setCursor(196, 2); canvas.print("BEEP"); }
   canvas.fillCircle(234, 6, 3, WiFi.status() == WL_CONNECTED ? TFT_GREEN : TFT_RED);
   if (millis() < timesUntil && tChat) {        // last reply: thinking time + voice time
@@ -812,7 +863,8 @@ void talk() {
     if (!jobOk) { showError(jobErr); break; }
 
     Mood now = jobMood;
-    M5.Speaker.playWav((const uint8_t*)bufs[buf], wavLen);
+    bool remote = jobRemote;                   // mate already said it on its own speaker
+    if (!remote) M5.Speaker.playWav((const uint8_t*)bufs[buf], wavLen);
     if (n + 1 < total) {                       // prepare the next reply meanwhile
       buf ^= 1;
       startJob(1 - who, false, n + 2 == total, buf);
