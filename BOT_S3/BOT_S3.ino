@@ -1,4 +1,4 @@
-// HOOTY BOT v1.4 - ESP32-S3 DevKitC (N16R8) + 1.3" OLED (SH1106) + MAX9814 mic + MAX98357A amp
+// HOOTY BOT v1.5 - ESP32-S3 DevKitC (N16R8) + 1.3" OLED (SH1106) + MAX9814 mic + MAX98357A amp
 // BOOT button: hold = talk | 3 quick taps = setup page
 // Says hello at start; talks with HOOTY (M5) in its DUO mode, found over ESP-NOW on the same WiFi
 // Wiring: OLED SDA 8 / SCL 9 | MIC OUT 4 | AMP BCLK 15 / LRC 16 / DIN 7 / SD 5 (amp is off while quiet)
@@ -473,16 +473,18 @@ void beaconSend() {
 }
 
 // ---------- Speaker (I2S to MAX98357A) ----------
-// Mono samples -> loudness + soft limiter -> both I2S channels (the amp plays (L+R)/2)
+// Mono samples -> volume -> both I2S channels (the amp plays (L+R)/2).
+// Clean up to 80%, only the loudest peaks are rounded off: no crackle.
 void outWrite(const int16_t* s, size_t n) {
   static int16_t buf[512];
-  const float drive = 1.4f, norm = 30000.0f / tanhf(1.4f);
   size_t i = 0;
   while (i < n) {
     size_t k = 0;
     while (i < n && k < 512) {
       float x = s[i++] * gain / 32767.0f;
-      int16_t v = (int16_t)(tanhf(drive * x) * norm);
+      float a = fabsf(x);
+      if (a > 0.8f) a = 0.8f + 0.2f * tanhf((a - 0.8f) / 0.2f);
+      int16_t v = (int16_t)((x < 0 ? -a : a) * 32000.0f);
       buf[k++] = v; buf[k++] = v;
     }
     i2s.write((const uint8_t*)buf, k * 2);
@@ -939,7 +941,7 @@ void setup() {
   persona = prefs.getString("persona", "");
   int vol = prefs.getString("vol", "5").toInt();
   if (vol < 1) vol = 1; if (vol > 10) vol = 10;
-  gain = 0.4f + vol * 0.25f;                   // 1 -> 0.65x ... 5 -> 1.65x ... 10 -> 2.9x
+  gain = vol * 0.1f;                           // 1 -> 0.1x ... 5 -> 0.5x ... 10 -> 1.0x (no distortion)
   olHost = prefs.getString("olhost", "");
   olHost.replace("http://", ""); olHost.replace(" ", "");
   if (olHost == "-") olHost = "";
