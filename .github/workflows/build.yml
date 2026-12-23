@@ -30,6 +30,9 @@ jobs:
       - name: Compile SPEAKER TEST
         run: |
           arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=huge_app" --output-dir build/spk SPEAKER_TEST
+      - name: Compile SOUND DIAG
+        run: |
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=huge_app" --output-dir build/diag SOUND_DIAG
       - name: Collect (small files, no 0xFF padding)
         run: |
           pip install -q esptool
@@ -46,6 +49,7 @@ jobs:
           pack bot BOT_S3 16MB 3-HOOTY-BOT-ESP32S3-DevKit
           pack scr SCREEN_TEST 16MB 4-SCREEN-TEST
           pack spk SPEAKER_TEST 16MB 5-SPEAKER-TEST
+          pack diag SOUND_DIAG 16MB 6-SOUND-DIAG
           ls -la out build/*/*.merged.bin
       - uses: actions/upload-artifact@v4
         with:
