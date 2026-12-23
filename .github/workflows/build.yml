@@ -24,12 +24,21 @@ jobs:
       - name: Compile HOOTY BOT (ESP32-S3 DevKitC N16R8)
         run: |
           arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app" --output-dir build/bot BOT_S3
-      - name: Collect
+      - name: Collect (small files, no 0xFF padding)
         run: |
+          pip install -q esptool
+          B0=$(find ~/.arduino15/packages/esp32/hardware/esp32 -name boot_app0.bin | head -1)
           mkdir out
-          cp build/hooty/HOOTY_AI.ino.merged.bin out/1-HOOTY-M5StickS3.bin
-          cp build/raad/RAAD_CAM.ino.merged.bin out/2-RAAD-ESP32S3CAM.bin
-          cp build/bot/BOT_S3.ino.merged.bin out/3-HOOTY-BOT-ESP32S3-DevKit.bin
+          pack() { # dir name flashsize outname
+            d=build/$1; n=$2
+            esptool.py --chip esp32s3 merge_bin -o out/$4.bin --flash_mode keep --flash_freq keep --flash_size $3 \
+              0x0 $d/$n.ino.bootloader.bin 0x8000 $d/$n.ino.partitions.bin 0xe000 $B0 0x10000 $d/$n.ino.bin
+            cp $d/$n.ino.bin out/$4-UPDATE-0x10000.bin
+          }
+          pack hooty HOOTY_AI 8MB 1-HOOTY-M5StickS3
+          pack raad RAAD_CAM 4MB 2-RAAD-ESP32S3CAM
+          pack bot BOT_S3 16MB 3-HOOTY-BOT-ESP32S3-DevKit
+          ls -la out build/*/*.merged.bin
       - uses: actions/upload-artifact@v4
         with:
           name: HOOTY-RAAD
