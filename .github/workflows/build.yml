@@ -27,6 +27,9 @@ jobs:
       - name: Compile SCREEN TEST
         run: |
           arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=huge_app" --output-dir build/scr SCREEN_TEST
+      - name: Compile SPEAKER TEST
+        run: |
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=huge_app" --output-dir build/spk SPEAKER_TEST
       - name: Collect (small files, no 0xFF padding)
         run: |
           pip install -q esptool
@@ -42,6 +45,7 @@ jobs:
           pack raad RAAD_CAM 4MB 2-RAAD-ESP32S3CAM
           pack bot BOT_S3 16MB 3-HOOTY-BOT-ESP32S3-DevKit
           pack scr SCREEN_TEST 16MB 4-SCREEN-TEST
+          pack spk SPEAKER_TEST 16MB 5-SPEAKER-TEST
           ls -la out build/*/*.merged.bin
       - uses: actions/upload-artifact@v4
         with:
