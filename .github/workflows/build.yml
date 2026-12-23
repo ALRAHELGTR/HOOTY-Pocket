@@ -24,12 +24,6 @@ jobs:
       - name: Compile HOOTY BOT (ESP32-S3 DevKitC N16R8)
         run: |
           arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app" --output-dir build/bot BOT_S3
-      - name: Decode crash (temporary)
-        run: |
-          A2L=$(find ~/.arduino15/packages/esp32/tools -name "xtensa-esp32s3-elf-addr2line" | head -1)
-          ELF=$(find build/bot -name "*.elf" | head -1)
-          sha256sum $ELF | cut -c1-9
-          $A2L -pfiaC -e $ELF 0x40376755 0x4037ec09 0x403856da 0x4037f36a 0x42043e16 0x4203140e 0x42044493 0x420444e2 0x420302cf 0x4200d254 0x4200d31c 0x4200ee1b 0x420093f5 0x420099b5 0x42017ed7 0x4037f87a
       - name: Compile SCREEN TEST
         run: |
           arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=huge_app" --output-dir build/scr SCREEN_TEST

@@ -1,4 +1,4 @@
-// HOOTY BOT v1.1 - ESP32-S3 DevKitC (N16R8) + 1.3" OLED (SH1106) + MAX9814 mic + MAX98357A amp
+// HOOTY BOT v1.2 - ESP32-S3 DevKitC (N16R8) + 1.3" OLED (SH1106) + MAX9814 mic + MAX98357A amp
 // BOOT button: hold = talk | 3 quick taps = setup page
 // Wiring: OLED SDA 8 / SCL 9 | MIC OUT 4 | AMP BCLK 15 / LRC 16 / DIN 7
 #include <WiFi.h>
@@ -648,7 +648,11 @@ void saveArg(const char* arg, const char* key) {
   if (v.length()) prefs.putString(key, v);
 }
 
+// Must run after WiFi is started (the network stack is not ready before)
 void webBegin() {
+  static bool started = false;
+  if (started) return;
+  started = true;
   server.on("/", HTTP_GET, []() { server.send(200, "text/html; charset=utf-8", PAGE); });
   server.on("/save", HTTP_POST, []() {
     saveArg("s", "ssid"); saveArg("p", "pass"); saveArg("k", "key");
@@ -668,6 +672,7 @@ void startSetup() {
   WiFi.mode(WIFI_AP);
   apPass = String(10000000 + esp_random() % 90000000);
   WiFi.softAP(apName.c_str(), apPass.c_str());
+  webBegin();
   message("SETUP", "WiFi: " + apName + "\nPass: " + apPass + "\n\nOpen:\nhttp://192.168.4.1");
 }
 
@@ -787,12 +792,12 @@ void setup() {
   olModel = prefs.getString("olmodel", "gemma3:4b");
   olModel.trim(); olModel.toLowerCase();
 
-  webBegin();
   if (!ssid.length() || !apiKey.length()) { startSetup(); return; }
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);                        // no WiFi power saving: faster replies
   WiFi.setAutoReconnect(true);
   WiFi.begin(ssid.c_str(), pass.c_str());
+  webBegin();
   uint32_t t = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t < 15000) {
     message("WiFi", "Connecting to\n" + ssid + " ...");
