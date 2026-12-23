@@ -36,6 +36,9 @@ jobs:
       - name: Compile SOUND DIAG 2
         run: |
           arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=huge_app" --output-dir build/diag2 SOUND_DIAG2
+      - name: Compile ECHO TEST
+        run: |
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=huge_app" --output-dir build/echo ECHO_TEST
       - name: Collect (small files, no 0xFF padding)
         run: |
           pip install -q esptool
@@ -54,6 +57,7 @@ jobs:
           pack spk SPEAKER_TEST 16MB 5-SPEAKER-TEST
           pack diag SOUND_DIAG 16MB 6-SOUND-DIAG
           pack diag2 SOUND_DIAG2 16MB 7-SOUND-DIAG2
+          pack echo ECHO_TEST 16MB 8-ECHO-TEST
           ls -la out build/*/*.merged.bin
       - uses: actions/upload-artifact@v4
         with:
