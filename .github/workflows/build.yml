@@ -21,11 +21,15 @@ jobs:
       - name: Compile RAAD (ESP32-S3-CAM)
         run: |
           arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=default" --output-dir build/raad RAAD_CAM
+      - name: Compile HOOTY BOT (ESP32-S3 DevKitC N16R8)
+        run: |
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app" --output-dir build/bot BOT_S3
       - name: Collect
         run: |
           mkdir out
           cp build/hooty/HOOTY_AI.ino.merged.bin out/1-HOOTY-M5StickS3.bin
           cp build/raad/RAAD_CAM.ino.merged.bin out/2-RAAD-ESP32S3CAM.bin
+          cp build/bot/BOT_S3.ino.merged.bin out/3-HOOTY-BOT-ESP32S3-DevKit.bin
       - uses: actions/upload-artifact@v4
         with:
           name: HOOTY-RAAD
