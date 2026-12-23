@@ -1,4 +1,4 @@
-// HOOTY BOT v1.0 - ESP32-S3 DevKitC (N16R8) + 1.3" OLED (SH1106) + MAX9814 mic + MAX98357A amp
+// HOOTY BOT v1.1 - ESP32-S3 DevKitC (N16R8) + 1.3" OLED (SH1106) + MAX9814 mic + MAX98357A amp
 // BOOT button: hold = talk | 3 quick taps = setup page
 // Wiring: OLED SDA 8 / SCL 9 | MIC OUT 4 | AMP BCLK 15 / LRC 16 / DIN 7
 #include <WiFi.h>
@@ -41,6 +41,8 @@ WebServer server(80);
 String ssid, pass, apiKey, chatModel, ttsModel, azKey, azRegion, azVoice, azPitch, olHost, olModel, botName, persona;
 String apPass, apName;
 bool setupMode = false;
+bool screenOk = false;                      // false: no screen found, robot still works without it
+int  scrSDA = 8, scrSCL = 9, scrAddr = 0;
 float gain = 1.6f;                          // speaker loudness (setup page: 1..10)
 
 int16_t* rec = nullptr;       // 22 samples kept free for the WAV header
@@ -517,6 +519,7 @@ void aiTask(void*) {
 
 // ---------- Face (128x64) ----------
 void drawFace(Mood m, bool talking) {
+  if (!screenOk) return;
   uint32_t t = millis();
   bool blink = false;
   if (t > nextBlink) {
@@ -568,6 +571,8 @@ void drawFace(Mood m, bool talking) {
 }
 
 void message(const String& title, const String& body) {
+  Serial.println(title + ": " + body);
+  if (!screenOk) return;
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_7x13B_tr);
   u8g2.drawStr(0, 11, title.c_str());
@@ -592,6 +597,26 @@ void showError(const String& e) {
   uint32_t t = millis();
   while (millis() - t < 6000 && digitalRead(PIN_BTN) == HIGH) delay(10);
   while (digitalRead(PIN_BTN) == LOW) delay(10);
+}
+
+// ---------- Screen finder ----------
+// Tries SDA 8 / SCL 9, then the wires swapped, at address 0x3C and 0x3D
+bool findScreen() {
+  const int pins[2][2] = {{8, 9}, {9, 8}};
+  for (int p = 0; p < 2; p++) {
+    Wire.begin(pins[p][0], pins[p][1], 100000);
+    for (int a = 0x3C; a <= 0x3D; a++) {
+      Wire.beginTransmission(a);
+      if (Wire.endTransmission() == 0) {
+        scrSDA = pins[p][0]; scrSCL = pins[p][1]; scrAddr = a;
+        Serial.printf("Screen found: SDA %d SCL %d addr 0x%02X\n", scrSDA, scrSCL, a);
+        return true;
+      }
+    }
+    Wire.end();
+  }
+  Serial.println("Screen NOT found: check VCC/GND/SDA/SCK wires");
+  return false;
 }
 
 // ---------- Settings page (setup WiFi and home WiFi) ----------
@@ -719,8 +744,12 @@ void setup() {
   pinMode(PIN_BTN, INPUT_PULLUP);
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_MIC, ADC_11db);
-  u8g2.setBusClock(400000);
-  u8g2.begin();                                // default S3 I2C pins: SDA 8, SCL 9
+  screenOk = findScreen();
+  if (screenOk) {
+    u8g2.setI2CAddress(scrAddr * 2);
+    u8g2.setBusClock(400000);
+    u8g2.begin();                              // Wire is already started on the pins found
+  }
   i2s.setPins(PIN_BCLK, PIN_LRC, PIN_DIN);
   if (!i2s.begin(I2S_MODE_STD, OUT_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO))
     Serial.println("I2S failed");
