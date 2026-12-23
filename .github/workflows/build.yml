@@ -24,6 +24,9 @@ jobs:
       - name: Compile HOOTY BOT (ESP32-S3 DevKitC N16R8)
         run: |
           arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app" --output-dir build/bot BOT_S3
+      - name: Compile SCREEN TEST
+        run: |
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=huge_app" --output-dir build/scr SCREEN_TEST
       - name: Collect (small files, no 0xFF padding)
         run: |
           pip install -q esptool
@@ -38,6 +41,7 @@ jobs:
           pack hooty HOOTY_AI 8MB 1-HOOTY-M5StickS3
           pack raad RAAD_CAM 4MB 2-RAAD-ESP32S3CAM
           pack bot BOT_S3 16MB 3-HOOTY-BOT-ESP32S3-DevKit
+          pack scr SCREEN_TEST 16MB 4-SCREEN-TEST
           ls -la out build/*/*.merged.bin
       - uses: actions/upload-artifact@v4
         with:
