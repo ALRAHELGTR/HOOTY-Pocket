@@ -1,6 +1,6 @@
-// HOOTY BOT v1.2 - ESP32-S3 DevKitC (N16R8) + 1.3" OLED (SH1106) + MAX9814 mic + MAX98357A amp
+// HOOTY BOT v1.3 - ESP32-S3 DevKitC (N16R8) + 1.3" OLED (SH1106) + MAX9814 mic + MAX98357A amp
 // BOOT button: hold = talk | 3 quick taps = setup page
-// Wiring: OLED SDA 8 / SCL 9 | MIC OUT 4 | AMP BCLK 15 / LRC 16 / DIN 7
+// Wiring: OLED SDA 8 / SCL 9 | MIC OUT 4 | AMP BCLK 15 / LRC 16 / DIN 7 / SD 5 (amp is off while quiet)
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
@@ -11,7 +11,7 @@
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 
-const int PIN_BTN = 0, PIN_MIC = 4, PIN_BCLK = 15, PIN_LRC = 16, PIN_DIN = 7;
+const int PIN_BTN = 0, PIN_MIC = 4, PIN_BCLK = 15, PIN_LRC = 16, PIN_DIN = 7, PIN_SD = 5;
 
 enum Mood { NEUTRAL, HAPPY, SAD, ANGRY, SURPRISED, LOVE, SLEEPY, THINKING, LISTENING };
 struct Turn { String user; String bot; };
@@ -423,6 +423,19 @@ void outSilence(size_t n) {
   while (n) { size_t k = n > 256 ? 256 : n; outWrite(z, k); n -= k; }
 }
 
+// The amp is switched on only while talking: no hiss and no heat in the speaker when quiet
+void ampOn() {
+  outSilence(OUT_RATE / 50);                   // fill the buffer with silence first
+  digitalWrite(PIN_SD, HIGH);
+  delay(5);
+}
+
+void ampOff() {
+  outSilence(OUT_RATE / 20);                   // let the last words finish
+  digitalWrite(PIN_SD, LOW);
+  outSilence(OUT_RATE / 50);
+}
+
 // Azure streams raw 24 kHz audio: it starts playing while the rest is still downloading
 bool azureSpeak(const String& text) {
   String t = text;
@@ -451,6 +464,7 @@ bool azureSpeak(const String& text) {
   if (code != 200) { jobErr = "Azure HTTP " + String(code); esp_http_client_cleanup(c); return false; }
   static uint8_t b[4096 + 2];
   size_t have = 0, total = 0;
+  ampOn();
   speaking = true;
   while (true) {
     int r = esp_http_client_read(c, (char*)b + have, 4096);
@@ -460,8 +474,8 @@ bool azureSpeak(const String& text) {
     outWrite((const int16_t*)b, even / 2);
     if (have & 1) { b[0] = b[even]; have = 1; } else have = 0;
   }
-  outSilence(OUT_RATE / 8);
   speaking = false;
+  ampOff();
   esp_http_client_cleanup(c);
   if (total < 1000) { jobErr = "Azure voice cut off"; return false; }
   return true;
@@ -489,10 +503,11 @@ bool geminiSpeak(const String& text) {
     p += 8 + sz;
   }
   if (p + 8 >= wavLen) { jobErr = "Unknown voice format"; return false; }
+  ampOn();
   speaking = true;
   outWrite((const int16_t*)(w + p + 8), (wavLen - p - 8) / 2);
-  outSilence(OUT_RATE / 8);
   speaking = false;
+  ampOff();
   return true;
 }
 
@@ -747,6 +762,8 @@ bool talk() {
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_BTN, INPUT_PULLUP);
+  pinMode(PIN_SD, OUTPUT);
+  digitalWrite(PIN_SD, LOW);                   // amp off until there is something to say
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_MIC, ADC_11db);
   screenOk = findScreen();
@@ -758,6 +775,7 @@ void setup() {
   i2s.setPins(PIN_BCLK, PIN_LRC, PIN_DIN);
   if (!i2s.begin(I2S_MODE_STD, OUT_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO))
     Serial.println("I2S failed");
+  outSilence(OUT_RATE / 10);
 
   rec  = (int16_t*)ps_malloc((MAX_REC + 22) * 2);
   resp = (char*)ps_malloc(RESP_CAP);
